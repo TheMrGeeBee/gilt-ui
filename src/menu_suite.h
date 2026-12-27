@@ -146,6 +146,12 @@ private:
     void play_sound(UiSound sound) const;
     void request_snapshot();
     void send_op(MenuOp op, const char* classname);
+    void read_book(const ItemCatalogMeta& meta); // or says why not
+    float modal_opened_ = 0.0f; // clock_ then
+    bool confirm_ready_ = false; // the key that opened it was let go: another press is meant
+    void watch_confirm_keys();
+    BookCheck check_book_now(const ItemCatalogMeta& meta) const;
+    static std::string book_message(const BookCheck& book); // why it cannot be read; empty when it can
     void send_world_freeze(bool frozen);
     bool try_handle_menu_hotkey(const std::string& key_low);
 
@@ -164,6 +170,9 @@ private:
     std::string place_name() const;
     void draw_journal_tab(UiCanvas& canvas, float alpha, float y_off);
     void draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off);
+    void draw_discipline_levels(UiCanvas& canvas, const MenuFrame& mf, const std::string& about, const LevelHelp& now,
+                                const LevelHelp& next, const char* now_caption, const char* next_caption, float alpha, float y_off);
+    void draw_feats_preview(UiCanvas& canvas, const MenuFrame& mf, float alpha, float y_off);
     void draw_modal(UiCanvas& canvas, float alpha);
 
     std::vector<int> visible_upgrade_disciplines() const;

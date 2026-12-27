@@ -44,7 +44,8 @@ enum class MenuOp : int32_t {
     Use         = 2,
     Drop        = 3,
     SetFreeze   = 4,
-    UpgradeStat = 5
+    UpgradeStat = 5,
+    ReadBook    = 6  // a skill book: its ability goes up by one and the book is gone
 };
 
 enum ItemEntryFlags : uint32_t {
@@ -100,6 +101,7 @@ struct MenuSnapshot {
     char map_name[64] = {};
     char active_weapon[64] = {};
     char worn_armor[64] = {};
+    char book_read[64] = {}; // the skill book just read, in the one snapshot that tells of it
 
     int32_t health = 100;
     int32_t max_health = 100;
@@ -157,6 +159,7 @@ struct ItemCatalogMeta {
     int dex_penalty = 0;
     std::string upgrade_ability; // VTMB skill book ability ("firearms", "computer", "dodge", ...)
     int knowledge_min = 0;       // VTMB skill book Research requirement
+    int book_grade = 0;          // 1 low, 2 mid, 3 high: what the reader's ability must be; 0: not said, cannot be read
     std::string occult_power;    // VTMB occult artifact power ("Dexterity", "BloodBuff", ...)
 };
 
@@ -210,10 +213,14 @@ public:
     int max_rank(int kind, int index) const;
     // Experience for the step from `rank` up; 0 when there is none (what cannot be bought further ends at max_rank).
     int cost(int kind, int index, int rank) const;
+    // What effects (the History, clothes, Blood Buff) add to the bought points, or take away. Limits and prices do not count it.
+    int bonus(int kind, int index) const;
+    // The most the bought points can be, whether or not the next one is for sale.
+    int limit(int kind, int index) const;
 private:
     static constexpr int kTraits = kNumAttributes + kNumAbilities + kNumDisciplines + 1;
     static int slot(int kind, int index);
-    struct Rule { bool known = false; int max = 0; std::array<int, kMaxRank> cost{}; };
+    struct Rule { bool known = false; int max = 0; int bonus = 0; int limit = 0; std::array<int, kMaxRank> cost{}; };
     std::array<Rule, kTraits> rules_{};
     bool nosferatu_ = false;
 };
@@ -223,6 +230,7 @@ int player_blood_max(const BLSE_HostAPI* host, int fallback);
 
 // What a feat is made of (vdata/system/feats.txt). The order is that of MenuSnapshot::feats.
 constexpr int kNumFeats = 14;
+constexpr int kResearchFeat = 9;
 struct FeatRule {
     std::vector<int> attributes, abilities, disciplines; // indexes into the k...Defs
     bool armor = false;
@@ -237,12 +245,22 @@ const char* python_menu_helper_source();
 std::array<FeatRule, kNumFeats> default_feat_rules();
 class MenuCatalog;
 const FeatRule& feat_rule_of(const MenuCatalog* catalog, int feat); // the standard one without a catalog
-int feat_sum(const MenuSnapshot& snap, const FeatRule& rule);        // what the points give, without effects
-int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule); // the game's own number, or that sum when it is not known
+// What the points give; with `rules` also what effects add to those traits.
+int feat_sum(const MenuSnapshot& snap, const FeatRule& rule, const TraitRules* rules = nullptr);
+int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule, const TraitRules* rules = nullptr); // the game's own number, or that sum when it is not known
 // The character's disciplines, also those without a point yet, in the order of kDisciplineDefs.
 std::vector<int> character_disciplines(const MenuSnapshot& snap);
 
 // Screen-side static data cache (reads vdata once through BLSE read_file + item_info).
+// How many points one more point of a trait gives the feat (kind: 0 attribute, 1 ability, 2 discipline); 0: none.
+int feat_gain(const FeatRule& rule, int kind, int index);
+
+// What the game says about one level of a discipline (stats.txt): "Level 3: Sleep" and what it does.
+struct LevelHelp {
+    std::string title, text;
+    bool empty() const { return text.empty(); }
+};
+
 class MenuCatalog {
 public:
     void init(const BLSE_HostAPI* host);
@@ -255,6 +273,8 @@ public:
     const QuestDef* find_quest(const std::string& title) const;
     std::string localized_map_name(const std::string& map_name) const;
     std::string stat_help_text(const std::string& internal_name) const;
+    bool has_stat_help(const std::string& internal_name) const;
+    LevelHelp stat_level_help(const std::string& internal_name, int level) const; // empty if the game says nothing
     // What the game says about a clan (vdata/system/clandoc000.txt); empty if it says nothing.
     std::string clan_text(const std::string& clan_name) const;
     // The disciplines a clan starts with (the same file), as indexes into kDisciplineDefs; empty if it says nothing.
@@ -295,11 +315,23 @@ private:
     std::unordered_map<std::string, size_t> quest_index_;
     std::unordered_map<std::string, std::string> map_names_;
     std::unordered_map<std::string, std::string> stat_help_;
+    std::unordered_map<std::string, LevelHelp> stat_level_help_; // "dominate 3"
     std::unordered_map<std::string, std::string> clan_text_;
     std::unordered_map<std::string, std::vector<int>> clan_disciplines_;
     std::array<FeatRule, kNumFeats> feat_rules_ = default_feat_rules();
     std::unordered_map<std::string, std::string> quest_obj_overrides_;
 };
+
+// Whether the character can learn from a skill book, by the rules of the game's own inventory: Research of at least
+// knowledge_min, and the ability (with effects) below 2 for a low book, 2 or 3 for a mid one, 4 for a high one. The
+// game itself checks nothing once it is told to read.
+enum class BookState { NotABook, Readable, NeedsResearch, NeedsAbility, NothingToLearn };
+struct BookCheck {
+    BookState state = BookState::NotABook;
+    int ability = -1; // index into kAbilityDefs
+    int needs = 0;    // the Research or the ability that is missing
+};
+BookCheck check_book(const ItemCatalogMeta& meta, const MenuSnapshot& snap, const TraitRules& rules, const FeatRule& research);
 
 // World-side inventory/character/quest snapshot gatherer & action executor.
 class MenuWorld {
@@ -316,8 +348,8 @@ public:
     void handle_before_load();
     void handle_before_save();
     void handle_game_loaded();
-    void handle_chargen_finished(const char* char_name);
     void handle_item_equipped(const char* item_class);
+    void handle_item_unequipped(const char* item_class);
     void handle_quest_changed(const char* quest_title, int state_id);
     void on_world_frame();
 
@@ -344,14 +376,17 @@ private:
     int deferred_snap_frames_ = 0;
     uint32_t deferred_seq_ = 0;
     std::string map_name_;
-    std::string char_name_;
-    std::string pending_cname_;
-    bool cname_dirty_ = false;
     std::string last_worn_armor_;
     std::string pending_equipped_weapon_;
     bool frozen_ = false;
     std::unordered_map<std::string, std::vector<int>> quest_history_;
     std::vector<std::string> quest_titles_;
+    MenuCatalog catalog_; // what a book teaches; read when the first one is
+    // A book being read. It is taken first, so that it can only be read if it can be taken. The command that gives the
+    // point runs with a later frame: if the point does not come, the book is given back.
+    struct Reading { std::string book; int ability = -1; int points = 0; int frames = 0; uint32_t seq = 0; };
+    Reading reading_;
+    void finish_reading();
 };
 
 } // namespace giltui

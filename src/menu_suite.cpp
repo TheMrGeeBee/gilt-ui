@@ -242,6 +242,22 @@ void MenuSuite::send_op(MenuOp op, const char* classname) {
     send_action_(req);
 }
 
+BookCheck MenuSuite::check_book_now(const ItemCatalogMeta& meta) const {
+    return check_book(meta, snap_, rules_, catalog_.feat_rule(kResearchFeat));
+}
+
+std::string MenuSuite::book_message(const BookCheck& book) {
+    switch (book.state) {
+        case BookState::NeedsResearch:
+            return lang::fill("You need a Research feat of at least %s to read this book.", {std::to_string(book.needs)});
+        case BookState::NeedsAbility:
+            return lang::fill("You need %s at %s or more to learn from this book.",
+                              {lang::tr(std::string(kAbilityDefs[book.ability].display_name)), std::to_string(book.needs)});
+        case BookState::NothingToLearn: return lang::tr(std::string("You have nothing left to learn from this book."));
+        default: return "";
+    }
+}
+
 void MenuSuite::open(MenuTab tab) {
     catalog_.ensure_loaded();
     const bool was_open = open_;
@@ -514,6 +530,8 @@ void MenuSuite::open_inspect_modal_for_selected(bool play_sfx) {
     const auto& r = filtered_items_[static_cast<size_t>(inv_selected_)];
     if (!r.meta) return;
     modal_ = ModalKind::Inspect;
+    modal_opened_ = clock_;
+    confirm_ready_ = false;
     modal_item_cls_ = r.meta->classname;
     modal_item_name_ = r.meta->display_name;
     if (r.meta->is_readable) record_read_letter(r.meta->classname.c_str());
@@ -825,6 +843,27 @@ void MenuSuite::rebuild_journal_view() {
     }
 }
 
+void MenuSuite::read_book(const ItemCatalogMeta& meta) {
+    const BookCheck book = check_book_now(meta);
+    if (book.state == BookState::Readable) {
+        send_op(MenuOp::ReadBook, meta.classname.c_str());
+        play_sound(UiSound::Page);
+    } else {
+        footer_error_ = book_message(book);
+        footer_error_timer_ = 4.0f;
+        play_sound(UiSound::Denied);
+    }
+}
+
+void MenuSuite::watch_confirm_keys() {
+    if (modal_ != ModalKind::Inspect || confirm_ready_ || clock_ - modal_opened_ < 0.35f) return; // nor a double tap
+    // Only a key seen to be up counts: when that cannot be told (-1), the Read button is the way.
+    if (!host_ || !BLSE_HOST_HAS(host_, key_state) || !host_->key_state) return;
+    for (const char* key : {"ENTER", "KP_ENTER", "SPACE"})
+        if (host_->key_state(host_->context, key) != 0) return;
+    confirm_ready_ = true;
+}
+
 void MenuSuite::run_primary_inventory_action() {
     if (inv_selected_ < 0 || inv_selected_ >= static_cast<int>(filtered_items_.size())) return;
     const DisplayItemRow& row = filtered_items_[static_cast<size_t>(inv_selected_)];
@@ -849,7 +888,7 @@ void MenuSuite::run_primary_inventory_action() {
         play_sound(UiSound::Item);
         return;
     }
-    open_inspect_modal_for_selected(true);
+    open_inspect_modal_for_selected(true); // a skill book too: reading uses it up, so that is a choice of its own there
 }
 
 void MenuSuite::begin_drop_action() {
@@ -923,6 +962,13 @@ void MenuSuite::on_key_down(const char* key_name, const char* context) {
     if (in_text || search_focused_) return;
 
     if (modal_ == ModalKind::Inspect) {
+        const ItemCatalogMeta& shown = catalog_.item_meta(modal_item_cls_);
+        if ((k == "enter" || k == "kp_enter" || k == "space") && check_book_now(shown).state == BookState::Readable) {
+            if (!confirm_ready_) return; // still the press that opened it
+            modal_ = ModalKind::None;
+            read_book(shown);
+            return;
+        }
         if (k == "f" || k == "enter" || k == "space") {
             modal_ = ModalKind::None;
             play_sound(UiSound::Close);
@@ -1228,6 +1274,11 @@ void MenuSuite::on_hud_click(const char* id, const char* button, float x, float 
 
     // Modal clicks (including clicking outside the modal card to dismiss)
     if (modal_ == ModalKind::Inspect) {
+        if (eid == "ms.mod.rd") {
+            modal_ = ModalKind::None;
+            read_book(catalog_.item_meta(modal_item_cls_));
+            return;
+        }
         if (eid == "ms.mod.cl" || eid == "ms.mod.dim") { modal_ = ModalKind::None; play_sound(UiSound::Close); return; }
         return;
     }
@@ -1669,6 +1720,7 @@ void MenuSuite::update_and_draw(UiCanvas& canvas, float dt) {
 
     last_vp_ = canvas.viewport();
     clock_ += dt;
+    watch_confirm_keys();
     if (text_cancel_cooldown_frames_ > 0) --text_cancel_cooldown_frames_;
     if (footer_error_timer_ > 0.0f) {
         footer_error_timer_ = std::max(0.0f, footer_error_timer_ - dt);
@@ -2291,6 +2343,10 @@ void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, f
         } else if (sm->blood_restored > 0) {
             stats.push_back({"RESTORES", "+" + std::to_string(sm->blood_restored) + " Blood", kInkBlood});
             stats.push_back({"CARRIED", std::to_string(sel_row->count), theme::kBone});
+        } else if (!sm->upgrade_ability.empty()) {
+            const bool learned = check_book_now(*sm).state != BookState::NeedsResearch;
+            stats.push_back({"ABILITY", sm->effect_summary, theme::kBone});
+            if (sm->knowledge_min > 0) stats.push_back({"RESEARCH", std::to_string(sm->knowledge_min), learned ? theme::kBone : kInkBlood});
         } else if (sm->category == ItemCategory::Occult) {
             stats.push_back({"EFFECT", "Passive", theme::kBone});
         } else {
@@ -2305,6 +2361,7 @@ void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, f
         if (is_equippable && (sel_row->flags & kItemFlagPending)) status = "Equipping\xE2\x80\xA6";
         else if (is_equippable && (sel_row->flags & kItemFlagWorn)) status = "Worn";
         else if (is_equippable && (sel_row->flags & kItemFlagEquipped)) status = "In hand";
+        else if (!sm->upgrade_ability.empty()) status = book_message(check_book_now(*sm));
         // What the gun fires, next to it: the rounds are not items of their own in this game.
         if (sel_ammo.known() && !sm->ammo_name.empty()) status += (status.empty() ? "" : "  \xC2\xB7  ") + sm->ammo_name;
 
@@ -2393,7 +2450,9 @@ void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, f
                                       sm->category == ItemCategory::Firearms ||
                                       sm->category == ItemCategory::Armor);
     const bool already_equipped = sel_row && is_equippable && ((sel_row->flags & (kItemFlagEquipped | kItemFlagWorn)) != 0);
+    const BookState book = sm ? check_book_now(*sm).state : BookState::NotABook;
     const char* act1_lbl = !sm ? "Equip"
+                         : book != BookState::NotABook ? "Read"
                          : (sm->is_readable ? "Read"
                          : (sm->is_consumable ? "Drink"
                          : (is_equippable ? (sm->category == ItemCategory::Armor ? "Wear" : "Equip") : "Inspect")));
@@ -2576,8 +2635,8 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
                         mul_alpha(sel ? 0xF5ECDCFFu : theme::kBone, alpha),
                         mf.font(21.0f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
             std::snprintf(id, sizeof(id), "ms.ch.ap%d", idx);
-            draw_pips(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
-                      snap_.attributes[idx], 5, alpha, Z + 5);
+            draw_pips_staged(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
+                      snap_.attributes[idx] + std::min(0, rules_.bonus(0, idx)), 0, 5, alpha, Z + 5, rules_.bonus(0, idx));
         }
     }
 
@@ -2622,8 +2681,8 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
                         mul_alpha(sel ? 0xF5ECDCFFu : theme::kBone, alpha),
                         mf.font(21.0f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
             std::snprintf(id, sizeof(id), "ms.ch.bp%d", idx);
-            draw_pips(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
-                      snap_.abilities[idx], 5, alpha, Z + 5);
+            draw_pips_staged(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
+                      snap_.abilities[idx] + std::min(0, rules_.bonus(1, idx)), 0, 5, alpha, Z + 5, rules_.bonus(1, idx));
         }
     }
 
@@ -2664,9 +2723,17 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
                 mul_alpha(cost_col, alpha), mf.font(16.0f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
 
     std::string help = catalog_.stat_help_text(cur_def->internal_name);
+    float help_size = 20.0f;
+    if (char_hover_kind_ == 2) { // and the level the character has
+        const LevelHelp level = catalog_.stat_level_help(cur_def->internal_name, cur_val + rules_.bonus(2, cur_idx));
+        if (!level.empty()) help += "\n" + level.title + ": " + level.text;
+        float tw = 0.0f, th = 0.0f;
+        while (help_size > 14.0f && canvas.measure_text(help.c_str(), mf.font(help_size), font_detail_.c_str(), 400, 0, tw, th, mf.dw(778.0f), 1.20f) &&
+               th > mf.dh(114.0f)) help_size -= 0.5f;
+    }
     const ClipRect hclip{true, mf.x(588.0f), mf.y(784.0f) + y_off, mf.dw(778.0f), mf.dh(116.0f)};
     canvas.text("ms.ch.dth", help.c_str(), mf.x(588.0f), mf.y(786.0f) + y_off,
-                mul_alpha(theme::kToastDetail, alpha), mf.font(20.0f),
+                mul_alpha(theme::kToastDetail, alpha), mf.font(help_size),
                 font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(778.0f), 1.20f, false, hclip);
 
     canvas.line("ms.ch.d2", mf.x(1392.0f), mf.y(176.0f) + y_off, mf.x(1392.0f), mf.y(912.0f) + y_off,
@@ -2727,8 +2794,8 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
         canvas.text(id, kDisciplineDefs[i].display_name, mf.x(1474.0f), dy + mf.dh(disc_h * 0.34f),
                     mul_alpha(theme::kBone, alpha), mf.font(17.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
         std::snprintf(id, sizeof(id), "ms.ch.dp%d", i);
-        draw_pips(canvas, mf, id, mf.x(1474.0f), dy + mf.dh(disc_h * 0.62f), 15.0f,
-                  snap_.disciplines[i], 5, alpha, Z + 5);
+        draw_pips_staged(canvas, mf, id, mf.x(1474.0f), dy + mf.dh(disc_h * 0.62f), 15.0f,
+                  snap_.disciplines[i] + std::min(0, rules_.bonus(2, i)), 0, 5, alpha, Z + 5, rules_.bonus(2, i));
     }
 
     // Dynamic FEATS top coordinate so 4-5 Disciplines never collide with FEATS.
@@ -2749,9 +2816,10 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
         const float fy = mf.y(feat_top_ref + 38.0f + static_cast<float>(row) * feat_row_step) + y_off;
         char id[32];
         std::snprintf(id, sizeof(id), "ms.ch.fn%d", i);
-        canvas.text(id, feat_names[i], name_x, fy, mul_alpha(kReadableMuted, alpha),
+        const bool affected = feat_gain(catalog_.feat_rule(i), char_hover_kind_, cur_idx) > 0; // by the selected trait
+        canvas.text(id, feat_names[i], name_x, fy, mul_alpha(affected ? 0xF5D98EFFu : kReadableMuted, alpha),
                     mf.font(20.0f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
-        const int live_val = feat_value(snap_, i, catalog_.feat_rule(i));
+        const int live_val = feat_value(snap_, i, catalog_.feat_rule(i), &rules_);
         char vbuf[16];
         std::snprintf(vbuf, sizeof(vbuf), "%d", live_val);
         std::snprintf(id, sizeof(id), "ms.ch.fv%d", i);
@@ -3237,12 +3305,120 @@ void MenuSuite::draw_tween_menu(UiCanvas& canvas, float alpha, float y_off, floa
 // Tab 4: Native GiltUI Upgrades Screen (Staged XP Spending & Live Feats)
 // ---------------------------------------------------------------------------
 
+// The right column of the Upgrades page while a discipline is selected (ref y 346..820): the description, the level
+// the character has (or has staged), and the next one; or the level whose dot is pointed at in place of one of them. The largest text size at which all of it fits.
+void MenuSuite::draw_discipline_levels(UiCanvas& canvas, const MenuFrame& mf, const std::string& about, const LevelHelp& now,
+                                       const LevelHelp& next, const char* now_caption, const char* next_caption, float alpha, float y_off) {
+    const int Z = theme::kZMenuBase + 10;
+    constexpr float x = 1296.0f, w = 468.0f, top = 346.0f, room = 474.0f, kHead = 48.0f, kGap = 16.0f, kSpacing = 1.12f;
+    const std::string* texts[3] = {&about, &now.text, &next.text};
+    float size = 18.5f, h[3] = {};
+    for (;; size -= 0.5f) {
+        float total = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            h[i] = 0.0f;
+            if (texts[i]->empty()) continue;
+            float tw = 0.0f, th = 0.0f;
+            if (canvas.measure_text(texts[i]->c_str(), mf.font(size), font_detail_.c_str(), 400, 0, tw, th, mf.dw(w), kSpacing) && th > 0.0f)
+                h[i] = th * mf.h / mf.fit;
+            else // not measured yet: an estimate
+                h[i] = std::ceil(static_cast<float>(texts[i]->size()) * size * 0.45f / w) * size * 1.35f;
+            total += h[i] + (i > 0 ? kGap + kHead : 0.0f);
+        }
+        if (total <= room || size <= 13.0f) break;
+    }
+    const ClipRect clip{true, mf.x(x), mf.y(top - 2.0f) + y_off, mf.dw(w), mf.dh(room + 2.0f)};
+    canvas.text("ms.up.id", about.c_str(), mf.x(x), mf.y(top) + y_off, mul_alpha(theme::kToastDetail, alpha), mf.font(size),
+                font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(w), kSpacing, false, clip);
+    float y = top + h[0];
+    auto block = [&](int n, const LevelHelp& level, const char* caption, uint32_t color) {
+        if (level.empty()) return;
+        y += kGap;
+        char id[24];
+        std::snprintf(id, sizeof(id), "ms.up.lr%d", n);
+        canvas.line(id, mf.x(x), mf.y(y) + y_off, mf.x(x + w), mf.y(y) + y_off, mul_alpha(0xC9A35C34u, alpha), 1, Z + 3);
+        std::snprintf(id, sizeof(id), "ms.up.lc%d", n);
+        const std::string label = lang::tr(std::string(caption));
+        const int label_px = mf.font(13.0f);
+        canvas.text(id, caption, mf.x(x + w), mf.y(y + 24.0f) + y_off, mul_alpha(theme::kGiltCaption, alpha), label_px,
+                    font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+        float lw = 0.0f, lh = 0.0f;
+        const float label_w = canvas.measure_text(label.c_str(), label_px, font_text_.c_str(), 700, 0, lw, lh) && lw > 0.0f
+            ? lw * mf.w / mf.fit : 130.0f;
+        std::snprintf(id, sizeof(id), "ms.up.lh%d", n);
+        canvas.text(id, level.title.c_str(), mf.x(x), mf.y(y + 24.0f) + y_off, mul_alpha(color, alpha),
+                    fit_px(canvas, mf, level.title.c_str(), 17.0f, font_display_.c_str(), 700, w - label_w - 16.0f),
+                    font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+        y += kHead - 6.0f;
+        std::snprintf(id, sizeof(id), "ms.up.lt%d", n);
+        canvas.text(id, level.text.c_str(), mf.x(x), mf.y(y) + y_off, mul_alpha(theme::kToastDetail, alpha), mf.font(size),
+                    font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(w), kSpacing, false, clip);
+        y += h[n] + 6.0f;
+    };
+    block(1, now, now_caption, theme::kBone);
+    block(2, next, next_caption, theme::kGilt);
+}
+
+void MenuSuite::draw_feats_preview(UiCanvas& canvas, const MenuFrame& mf, float alpha, float y_off) {
+    const int Z = theme::kZMenuBase + 10;
+    // Live 14-Feat Preview (ref y 472..810)
+    canvas.line("ms.up.fhr", mf.x(1296.0f), mf.y(470.0f) + y_off, mf.x(1764.0f), mf.y(470.0f) + y_off,
+                mul_alpha(0xC9A35C34u, alpha), 1, Z + 3);
+    canvas.text("ms.up.fth", "FEATS PREVIEW", mf.x(1296.0f), mf.y(494.0f) + y_off,
+                mul_alpha(theme::kBone, alpha), mf.font(18.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+
+    static const char* const feat_names[kNumFeats] = {"Unarmed", "Melee", "Ranged", "Defense", "Soak", "Lockpicking", "Sneaking",
+                                                      "Hacking", "Inspection", "Research", "Persuasion", "Seduction", "Intimidate", "Haggle"};
+    // The feats the selected trait counts for stand out; pointing at its + shows what the point would add.
+    const int kind = upg_hover_kind_, idx = upg_hover_idx_;
+    const int points = stat_base_value(kind, idx) + stat_staged_value(kind, idx);
+    const int cost = rules_.cost(kind, idx, points);
+    const bool buying = kind < 2 && hovered_id_ == (kind == 0 ? "ms.up.pa" : "ms.up.pb") + std::to_string(idx) &&
+                        points < stat_max_value(kind, idx) && cost > 0 && remaining_xp() >= cost;
+    bool any_affected = false;
+    for (int i = 0; i < kNumFeats; ++i) any_affected = any_affected || feat_gain(catalog_.feat_rule(i), kind, idx) > 0;
+    struct FeatDiff { const char* name; int v0; int v1; bool affected; };
+    FeatDiff feats[kNumFeats];
+    for (int i = 0; i < kNumFeats; ++i) {
+        // What the game counts now, and what the staged points add by its own rules (feats.txt).
+        const FeatRule& rule = catalog_.feat_rule(i);
+        int gain = 0;
+        for (int t : rule.attributes) gain += staged_attr_[t];
+        for (int t : rule.abilities) gain += staged_abl_[t];
+        for (int t : rule.disciplines) gain += staged_disc_[t];
+        const int of_trait = feat_gain(rule, kind, idx);
+        if (buying) gain += of_trait;
+        const int now = feat_value(snap_, i, rule, &rules_);
+        feats[i] = {feat_names[i], now, std::max(now, std::min(now + gain, rule.max)), of_trait > 0};
+    }
+    for (int i = 0; i < 14; ++i) {
+        const int col = i / 7;
+        const int row = i % 7;
+        const float nx = mf.x(col == 0 ? 1296.0f : 1542.0f);
+        const float vx = mf.x(col == 0 ? 1516.0f : 1764.0f);
+        const float fy = mf.y(530.0f + static_cast<float>(row) * 38.0f) + y_off;
+        const bool boosted = (feats[i].v1 > feats[i].v0);
+        const float fa = alpha * (any_affected && !feats[i].affected && !boosted ? 0.55f : 1.0f);
+        char id[24];
+        std::snprintf(id, sizeof(id), "ms.up.fn%d", i);
+        canvas.text(id, feats[i].name, nx, fy, mul_alpha(feats[i].affected ? 0xF5D98EFFu : boosted ? theme::kBone : kReadableMuted, fa),
+                    mf.font(18.5f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
+        char vb[24];
+        if (boosted) std::snprintf(vb, sizeof(vb), "%d \xE2\x86\x92 %d", feats[i].v0, feats[i].v1);
+        else std::snprintf(vb, sizeof(vb), "%d", feats[i].v0);
+        std::snprintf(id, sizeof(id), "ms.up.fv%d", i);
+        canvas.text(id, vb, vx, fy, mul_alpha(boosted ? 0xF5D98EFFu : theme::kBone, fa),
+                    mf.font(17.5f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+    }
+}
+
 void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
     const MenuFrame mf(canvas.viewport());
     const int Z = theme::kZMenuBase + 10;
     const int spent_xp = staged_xp_spent();
     const int rem_xp = remaining_xp();
 
+    int pointed_level = 0; // the dot of the selected discipline that is under the cursor
     // Helper: draw one upgradeable stat row inside a 352px column (or Discipline cell).
     auto draw_stat_row = [&](int kind, int idx, const char* name, float col_x_ref, float row_cy_ref,
                              const char* row_pfx, const char* plus_pfx, const char* minus_pfx,
@@ -3287,7 +3463,17 @@ void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
 
         std::snprintf(id, sizeof(id), "%sp%d", row_pfx, idx);
         draw_pips_staged(canvas, mf, id, rx + mf.dw(146.0f), ry - mf.dh(8.5f), 17.0f,
-                         base, staged, 5, alpha * (max_v == 0 ? 0.38f : 1.0f), Z + 5);
+                         base, staged, 5, alpha * (max_v == 0 ? 0.38f : 1.0f), Z + 5, rules_.bonus(kind, idx));
+        if (kind == 2 && sel) {
+            const float dot = (cursor_x_ - rx - mf.dw(146.0f)) / mf.dw(17.0f);
+            const int level = static_cast<int>(std::floor(dot)) + 1;
+            if (level >= 1 && level <= 5 && std::fabs(cursor_y_ - ry) <= mf.dh(16.0f) &&
+                !catalog_.stat_level_help(kDisciplineDefs[idx].internal_name, level).empty()) {
+                pointed_level = level;
+                canvas.box("ms.up.lp", rx + mf.dw(146.0f + 17.0f * static_cast<float>(level - 1)), ry + mf.dh(10.0f), mf.dw(17.0f), mf.line_h(),
+                           mul_alpha(0xF5D98EFFu, alpha), 0, Z + 6);
+            }
+        }
 
         // Minus button (only drawn when staged > 0 to keep element budget lean and visual calm)
         if (can_sub) {
@@ -3508,7 +3694,7 @@ void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
     canvas.needle_rule("ms.up.rr1", rcx, mf.y(290.0f) + y_off, mf.dw(140.0f), mf.dw(210.0f),
                        alpha, theme::kGilt, Z + 4);
 
-    // Selected Trait Inspector (ref y 306..464)
+    // Selected Trait Inspector (ref y 306..464; a discipline takes the room of the feats too)
     const char* insp_name = "Strength";
     const char* insp_key  = "strength";
     if (upg_hover_kind_ == 0) {
@@ -3548,48 +3734,31 @@ void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
     if (help.empty() && upg_hover_kind_ == 3) {
         help = "Measures your remaining connection to mortal conscience. Higher Humanity helps resist the Beast and Frenzy.";
     }
-    const ClipRect iclip{true, mf.x(1296.0f), mf.y(344.0f) + y_off, mf.dw(468.0f), mf.dh(116.0f)};
-    canvas.text("ms.up.id", help.c_str(), mf.x(1296.0f), mf.y(346.0f) + y_off,
-                mul_alpha(theme::kToastDetail, alpha), mf.font(18.5f), font_detail_.c_str(),
-                400, 0, 0, 0, Z + 5, mf.dw(468.0f), 1.18f, false, iclip);
-
-    // Live 14-Feat Preview (ref y 472..810)
-    canvas.line("ms.up.fhr", mf.x(1296.0f), mf.y(470.0f) + y_off, mf.x(1764.0f), mf.y(470.0f) + y_off,
-                mul_alpha(0xC9A35C34u, alpha), 1, Z + 3);
-    canvas.text("ms.up.fth", "FEATS PREVIEW", mf.x(1296.0f), mf.y(494.0f) + y_off,
-                mul_alpha(theme::kBone, alpha), mf.font(18.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
-
-    static const char* const feat_names[kNumFeats] = {"Unarmed", "Melee", "Ranged", "Defense", "Soak", "Lockpicking", "Sneaking",
-                                                      "Hacking", "Inspection", "Research", "Persuasion", "Seduction", "Intimidate", "Haggle"};
-    struct FeatDiff { const char* name; int v0; int v1; };
-    FeatDiff feats[kNumFeats];
-    for (int i = 0; i < kNumFeats; ++i) {
-        // What the game counts now, and what the staged points add by its own rules (feats.txt).
-        const FeatRule& rule = catalog_.feat_rule(i);
-        int gain = 0;
-        for (int t : rule.attributes) gain += staged_attr_[t];
-        for (int t : rule.abilities) gain += staged_abl_[t];
-        for (int t : rule.disciplines) gain += staged_disc_[t];
-        const int now = feat_value(snap_, i, rule);
-        feats[i] = {feat_names[i], now, std::max(now, std::min(now + gain, rule.max))};
+    // A discipline: what its level does and what the next one will do, in place of the feats.
+    LevelHelp level_now, level_next;
+    const char* now_caption = istg > 0 ? "NEW RANK" : "CURRENT RANK";
+    const char* next_caption = "NEXT RANK";
+    if (upg_hover_kind_ == 2) {
+        const int shown = icur + rules_.bonus(2, upg_hover_idx_); // as many as the dots
+        level_now = catalog_.stat_level_help(insp_key, shown);
+        if (icur < imax) level_next = catalog_.stat_level_help(insp_key, shown + 1);
+        if (pointed_level > 0 && pointed_level < shown) {
+            level_now = catalog_.stat_level_help(insp_key, pointed_level);
+            if (pointed_level <= shown - istg) now_caption = "LEARNED"; // else a staged one
+        } else if (pointed_level > shown && (pointed_level > shown + 1 || level_next.empty())) {
+            level_next = catalog_.stat_level_help(insp_key, pointed_level);
+            next_caption = "NOT LEARNED";
+        }
     }
-    for (int i = 0; i < 14; ++i) {
-        const int col = i / 7;
-        const int row = i % 7;
-        const float nx = mf.x(col == 0 ? 1296.0f : 1542.0f);
-        const float vx = mf.x(col == 0 ? 1516.0f : 1764.0f);
-        const float fy = mf.y(530.0f + static_cast<float>(row) * 38.0f) + y_off;
-        const bool boosted = (feats[i].v1 > feats[i].v0);
-        char id[24];
-        std::snprintf(id, sizeof(id), "ms.up.fn%d", i);
-        canvas.text(id, feats[i].name, nx, fy, mul_alpha(boosted ? theme::kBone : kReadableMuted, alpha),
-                    mf.font(18.5f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
-        char vb[24];
-        if (boosted) std::snprintf(vb, sizeof(vb), "%d \xE2\x86\x92 %d", feats[i].v0, feats[i].v1);
-        else std::snprintf(vb, sizeof(vb), "%d", feats[i].v0);
-        std::snprintf(id, sizeof(id), "ms.up.fv%d", i);
-        canvas.text(id, vb, vx, fy, mul_alpha(boosted ? 0xF5D98EFFu : theme::kBone, alpha),
-                    mf.font(17.5f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+    const bool show_levels = !level_now.empty() || !level_next.empty();
+    if (show_levels) {
+        draw_discipline_levels(canvas, mf, help, level_now, level_next, now_caption, next_caption, alpha, y_off);
+    } else {
+        const ClipRect iclip{true, mf.x(1296.0f), mf.y(344.0f) + y_off, mf.dw(468.0f), mf.dh(116.0f)};
+        canvas.text("ms.up.id", help.c_str(), mf.x(1296.0f), mf.y(346.0f) + y_off,
+                    mul_alpha(theme::kToastDetail, alpha), mf.font(18.5f), font_detail_.c_str(),
+                    400, 0, 0, 0, Z + 5, mf.dw(468.0f), 1.18f, false, iclip);
+        draw_feats_preview(canvas, mf, alpha, y_off);
     }
 
     // Apply & Reset Action Buttons (ref y 834..890)
@@ -3694,8 +3863,15 @@ void MenuSuite::draw_modal(UiCanvas& canvas, float alpha) {
                     mul_alpha(theme::kToastDetail, alpha), mf.font(21.0f), text,
                     400, 0, 0, 0, Z + 11, mf.dw(w - 160.0f), 1.22f, false, mclip);
 
-        const Prompt ps[1] = {{"ms.mod.k1", "ms.mod.cl", "Esc", "Close"}};
-        centred_prompts(ps, 1, mf.y(y0 + h - 40.0f));
+        const BookCheck book = check_book_now(meta);
+        const std::string why = book_message(book);
+        if (!why.empty()) {
+            canvas.text("ms.mod.wy", why.c_str(), mf.x(960.0f), mf.y(y0 + h - 76.0f), mul_alpha(theme::kGiltCaption, alpha), mf.font(19.0f),
+                        text, 400, BLSE_FONT_ITALIC, 1, 1, Z + 11);
+        }
+        const Prompt ps[2] = {{"ms.mod.k2", "ms.mod.rd", "Enter", "Read"}, {"ms.mod.k1", "ms.mod.cl", "Esc", "Close"}};
+        if (book.state == BookState::Readable) centred_prompts(ps, 2, mf.y(y0 + h - 40.0f));
+        else centred_prompts(ps + 1, 1, mf.y(y0 + h - 40.0f));
     }
 }
 

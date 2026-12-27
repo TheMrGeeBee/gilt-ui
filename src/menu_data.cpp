@@ -144,6 +144,7 @@ std::vector<KvTok> tokenize_kv(const char* text) {
 
 // Strictly Python 2.1 compatible (vampire_python21.dll): no ternary expressions (2.5+)
 // and no nested lexical closures (2.2+ default).
+// The player's fields are named base_intimidate and base_computers, unlike the traits (intimidation, computer).
 const char* kPythonMenuHelper =
     "def _giltui_g(p, n, d=0):\n"
     "    try:\n"
@@ -188,7 +189,7 @@ const char* kPythonMenuHelper =
     "        for s in ('strength','dexterity','stamina','charisma','manipulation','appearance','perception','intelligence','wits'):\n"
     "            a_list.append(str(_giltui_gb(p, s, 1)))\n"
     "        b_list = []\n"
-    "        for s in ('brawl','dodge','intimidation','subterfuge','firearms','melee','security','stealth','computer','finance','investigation','academics'):\n"
+    "        for s in ('brawl','dodge','intimidate','subterfuge','firearms','melee','security','stealth','computers','finance','investigation','academics'):\n"
     "            b_list.append(str(_giltui_gb(p, s, 0)))\n"
     "        d_list = []\n"
     "        for s in ('animalism','auspex','celerity','dementation','dominate','fortitude','obfuscate','potence','presence','protean','thaumaturgy'):\n"
@@ -289,6 +290,8 @@ void TraitRules::refresh(const BLSE_HostAPI* host, const MenuSnapshot& snap) {
         if (!host->player_trait(host->context, name, -1, &t)) return;
         r.known = true;
         r.max = std::clamp(t.buy_max, 0, kMaxRank);
+        r.limit = r.max;
+        r.bonus = std::clamp(std::max(0, t.value) - std::max(0, t.base), -kMaxRank, kMaxRank);
         // In the split's window the snapshot and the game's sheet can be a moment apart: from the lower one on.
         int priced = t.base; // the rank t.cost is for
         for (int rank = std::clamp(t.base, 0, std::max(0, points)); rank < r.max; ++rank) {
@@ -313,6 +316,16 @@ int TraitRules::max_rank(int kind, int index) const {
     if (rules_[static_cast<size_t>(s)].known) return rules_[static_cast<size_t>(s)].max;
     if (kind == 0 && index == 5 && nosferatu_) return 0; // a Nosferatu's Appearance stays at 0
     return kind == 3 ? 10 : 5;
+}
+
+int TraitRules::limit(int kind, int index) const {
+    const int s = slot(kind, index);
+    return s >= 0 && rules_[static_cast<size_t>(s)].known ? rules_[static_cast<size_t>(s)].limit : max_rank(kind, index);
+}
+
+int TraitRules::bonus(int kind, int index) const {
+    const int s = slot(kind, index);
+    return s < 0 ? 0 : rules_[static_cast<size_t>(s)].bonus;
 }
 
 int TraitRules::cost(int kind, int index, int rank) const {
@@ -685,6 +698,12 @@ void MenuCatalog::parse_stat_help(const char* text) {
             if (stat_help_.find(cur_internal) == stat_help_.end()) {
                 stat_help_[cur_internal] = v;
             }
+        } else if (!cur_internal.empty() && !v.empty() && (kl.rfind("helptexth", 0) == 0 || kl.rfind("helptextl", 0) == 0)) {
+            const int level = std::atoi(kl.c_str() + 9);
+            if (level < 1) continue;
+            LevelHelp& help = stat_level_help_[cur_internal + " " + std::to_string(level)];
+            std::string& part = kl[8] == 'h' ? help.title : help.text;
+            if (part.empty()) part = trim_copy(v);
         }
     }
 }
@@ -710,16 +729,39 @@ const FeatRule& feat_rule_of(const MenuCatalog* catalog, int feat) {
     return catalog ? catalog->feat_rule(feat) : standard[static_cast<size_t>(feat)];
 }
 
-int feat_sum(const MenuSnapshot& snap, const FeatRule& rule) {
+int feat_sum(const MenuSnapshot& snap, const FeatRule& rule, const TraitRules* rules) {
+    auto with_effects = [&](int kind, int i, int points) { return std::max(0, points + (rules ? rules->bonus(kind, i) : 0)); };
     int sum = rule.armor ? snap.armor_rating : 0;
-    for (int i : rule.attributes) sum += snap.attributes[i];
-    for (int i : rule.abilities) sum += snap.abilities[i];
-    for (int i : rule.disciplines) sum += snap.disciplines[i];
+    for (int i : rule.attributes) sum += with_effects(0, i, snap.attributes[i]);
+    for (int i : rule.abilities) sum += with_effects(1, i, snap.abilities[i]);
+    for (int i : rule.disciplines) sum += with_effects(2, i, snap.disciplines[i]);
     return sum;
 }
 
-int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule) {
-    return snap.feats[feat] >= 0 ? static_cast<int>(snap.feats[feat]) : feat_sum(snap, rule);
+int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule, const TraitRules* rules) {
+    return snap.feats[feat] >= 0 ? static_cast<int>(snap.feats[feat]) : feat_sum(snap, rule, rules);
+}
+
+BookCheck check_book(const ItemCatalogMeta& meta, const MenuSnapshot& snap, const TraitRules& rules, const FeatRule& research) {
+    BookCheck c;
+    for (int i = 0; i < kNumAbilities; ++i)
+        if (meta.upgrade_ability == kAbilityDefs[i].internal_name) c.ability = i;
+    if (c.ability < 0 || meta.book_grade < 1 || meta.book_grade > 3) return c;
+    const int points = snap.abilities[c.ability], value = points + rules.bonus(1, c.ability);
+    static const int kFrom[] = {0, 2, 4}, kTo[] = {1, 3, 4};
+    const int from = kFrom[meta.book_grade - 1], to = kTo[meta.book_grade - 1];
+    if (feat_value(snap, kResearchFeat, research, &rules) < meta.knowledge_min) {
+        c.state = BookState::NeedsResearch;
+        c.needs = meta.knowledge_min;
+    } else if (value > to || points >= rules.limit(1, c.ability)) { // at its limit the game would take the book for nothing
+        c.state = BookState::NothingToLearn;
+    } else if (value < from) {
+        c.state = BookState::NeedsAbility;
+        c.needs = from;
+    } else {
+        c.state = BookState::Readable;
+    }
+    return c;
 }
 
 std::vector<int> character_disciplines(const MenuSnapshot& snap) {
@@ -843,6 +885,7 @@ void MenuCatalog::parse_item_vdata(const char* text, ItemCatalogMeta& meta) cons
         else if (kl == "bloodpoints_restored") meta.blood_restored = std::atoi(v.c_str());
         else if (kl == "upgrade_ability" && !v.empty()) meta.upgrade_ability = to_lower(v);
         else if (kl == "knowledge_min") meta.knowledge_min = std::atoi(v.c_str());
+        else if (kl == "grade") { const std::string gr = to_lower(v); meta.book_grade = gr == "low" ? 1 : gr == "mid" ? 2 : gr == "high" ? 3 : 0; }
         else if (kl == "occult_power" && !v.empty()) meta.occult_power = v;
         else if (kl == "ammoprintname" && !v.empty()) meta.ammo_name = v;
         else if (kl == "ammodescription" && !v.empty()) meta.ammo_description = v;
@@ -878,7 +921,8 @@ void MenuCatalog::parse_item_vdata(const char* text, ItemCatalogMeta& meta) cons
 }
 
 void MenuCatalog::finalize_effect_summary(ItemCatalogMeta& meta) const {
-    meta.category = classify_item(meta.classname, meta.type_raw);
+    const bool skill_book = !meta.upgrade_ability.empty();
+    meta.category = skill_book ? ItemCategory::Papers : classify_item(meta.classname, meta.type_raw);
     meta.is_hidden = (meta.type_raw == "hidden" ||
                       meta.classname == "item_w_fists" ||
                       meta.classname == "item_w_unarmed" ||
@@ -897,7 +941,7 @@ void MenuCatalog::finalize_effect_summary(ItemCatalogMeta& meta) const {
                    s.find("memo") != std::string::npos || s.find("book") != std::string::npos ||
                    s.find("flyer") != std::string::npos || s.find("invitation") != std::string::npos;
         };
-        meta.is_readable = (meta.category == ItemCategory::Papers) && (has_doc_word(low_cls) || has_doc_word(low_nm));
+        meta.is_readable = (meta.category == ItemCategory::Papers) && !skill_book && (has_doc_word(low_cls) || has_doc_word(low_nm));
     }
     meta.is_quest = (!meta.is_droppable && (meta.category == ItemCategory::Keys || meta.category == ItemCategory::Papers));
 
@@ -911,8 +955,15 @@ void MenuCatalog::finalize_effect_summary(ItemCatalogMeta& meta) const {
         default:                     meta.type_label = meta.is_readable ? "Document" : "Gear"; break;
     }
 
+    if (skill_book) meta.type_label = "Skill book";
+
     char eff[64] = {};
-    if (meta.dmg_num > 0) {
+    if (skill_book) {
+        const char* teaches = meta.upgrade_ability.c_str();
+        for (const auto& def : kAbilityDefs)
+            if (meta.upgrade_ability == def.internal_name) teaches = def.display_name;
+        std::snprintf(eff, sizeof(eff), "%s", teaches);
+    } else if (meta.dmg_num > 0) {
         std::snprintf(eff, sizeof(eff), "%d %s", meta.dmg_num, meta.dmg_type.empty() ? "Lethal" : meta.dmg_type.c_str());
     } else if (meta.armor_rating > 0) {
         if (meta.dex_penalty < 0)
@@ -1027,12 +1078,32 @@ std::string MenuCatalog::stat_help_text(const std::string& internal_name) const 
     return "A core Kindred trait governing your rolls and capabilities in the World of Darkness.";
 }
 
+int feat_gain(const FeatRule& rule, int kind, int index) {
+    if (kind < 0 || kind > 2) return 0;
+    const std::vector<int>& parts = kind == 0 ? rule.attributes : kind == 1 ? rule.abilities : rule.disciplines;
+    return static_cast<int>(std::count(parts.begin(), parts.end(), index));
+}
+
+bool MenuCatalog::has_stat_help(const std::string& internal_name) const {
+    return stat_help_.count(to_lower(internal_name)) != 0;
+}
+
+LevelHelp MenuCatalog::stat_level_help(const std::string& internal_name, int level) const {
+    const auto it = stat_level_help_.find(to_lower(internal_name) + " " + std::to_string(level));
+    if (it == stat_level_help_.end()) return {};
+    LevelHelp help = it->second;
+    while (!help.title.empty() && (help.title.back() == ':' || help.title.back() == ' ')) help.title.pop_back(); // "Level 3:"
+    if (help.title.empty()) help.title = std::to_string(level);
+    return help;
+}
+
 // ---------------------------------------------------------------------------
 // World-side snapshot & action handler
 // ---------------------------------------------------------------------------
 
 void MenuWorld::init(const BLSE_HostAPI* host, int split_role, DeferredSnapshotFn on_deferred_snap) {
     host_ = host;
+    catalog_.init(host);
     role_ = split_role;
     linked_ = (host && BLSE_HOST_HAS(host, split_linked) && host->split_linked)
                   ? (host->split_linked(host->context) != 0)
@@ -1040,6 +1111,7 @@ void MenuWorld::init(const BLSE_HostAPI* host, int split_role, DeferredSnapshotF
     on_deferred_snap_ = on_deferred_snap;
     py_ready_ = false;
     deferred_snap_frames_ = 0;
+    reading_ = {};
     deferred_seq_ = 0;
 }
 
@@ -1051,14 +1123,10 @@ void MenuWorld::handle_level_init(const char* map_name) {
     map_name_ = map_name ? map_name : "";
     py_ready_ = false;
     deferred_snap_frames_ = 0;
-    if (cname_dirty_ && !char_name_.empty()) {
-        persist_state();
-        cname_dirty_ = false;
-    }
 }
 
 void MenuWorld::handle_level_shutdown() {
-    // Keep char_name_, last_worn_armor_ and quest_history_ across map transitions.
+    // Keep last_worn_armor_ and quest_history_ across map transitions.
     // They are only cleared on new_game or before_load.
     if (host_ && BLSE_HOST_HAS(host_, time_scale) && host_->time_scale) {
         host_->time_scale(host_->context, 1.0f);
@@ -1071,27 +1139,21 @@ void MenuWorld::handle_level_shutdown() {
 }
 
 void MenuWorld::handle_new_game() {
-    // blse.chargen_finished fires before the map change to sp_theatre, and blse.new_game
-    // fires at that map's start with fresh save data: promote pending_cname_ instead of wiping it.
-    char_name_ = std::move(pending_cname_);
-    pending_cname_.clear();
-    cname_dirty_ = !char_name_.empty();
     last_worn_armor_.clear();
     pending_equipped_weapon_.clear();
     frozen_ = false;
     quest_history_.clear();
     deferred_snap_frames_ = 0;
+    reading_ = {};
 }
 
 void MenuWorld::handle_before_load() {
-    char_name_.clear();
-    pending_cname_.clear();
-    cname_dirty_ = false;
     last_worn_armor_.clear();
     pending_equipped_weapon_.clear();
     frozen_ = false;
     quest_history_.clear();
     deferred_snap_frames_ = 0;
+    reading_ = {};
 }
 
 void MenuWorld::handle_before_save() {
@@ -1102,15 +1164,17 @@ void MenuWorld::handle_game_loaded() {
     restore_state();
 }
 
-void MenuWorld::handle_chargen_finished(const char* char_name) {
-    if (char_name && char_name[0]) {
-        pending_cname_ = char_name;
-    }
-}
-
 void MenuWorld::handle_item_equipped(const char* item_class) {
     if (item_class && std::strncmp(item_class, "item_a_", 7) == 0) {
         last_worn_armor_ = item_class;
+        persist_state();
+    }
+}
+
+void MenuWorld::handle_item_unequipped(const char* item_class) {
+    // Another armor may have been put on first, and what goes with a level that ends is still worn in the next.
+    if (item_class && !map_name_.empty() && to_lower(item_class) == to_lower(last_worn_armor_)) {
+        last_worn_armor_.clear();
         persist_state();
     }
 }
@@ -1168,20 +1232,24 @@ void MenuWorld::deserialize_quest_history(const std::string& data) {
     }
 }
 
+// Called at every change as well as before a save: BLSE announces saves only on the game build it has checked.
 void MenuWorld::persist_state() {
     if (!host_ || !BLSE_HOST_HAS(host_, save_set_versioned) || !host_->save_set_versioned) return;
-    if (!char_name_.empty()) {
-        host_->save_set_versioned(host_->context, "giltui.cname", 1u,
-                                  char_name_.data(), char_name_.size());
-    }
     if (!last_worn_armor_.empty()) {
         host_->save_set_versioned(host_->context, "giltui.armor", 1u,
                                   last_worn_armor_.data(), last_worn_armor_.size());
+    } else { // none worn: an earlier one must not come back, not from the old name either
+        host_->save_set_versioned(host_->context, "giltui.armor", 1u, nullptr, 0);
+        host_->save_set_versioned(host_->context, "bloodui.armor", 1u, nullptr, 0);
     }
     std::string qh = serialize_quest_history();
     if (!qh.empty()) {
         host_->save_set_versioned(host_->context, "giltui.qhist", 1u, qh.data(), qh.size());
     }
+    // A book taken whose point has not come yet: "ability points class". Nothing to remember: the record goes.
+    std::string book;
+    if (reading_.ability >= 0) book = std::to_string(reading_.ability) + " " + std::to_string(reading_.points) + " " + reading_.book;
+    host_->save_set_versioned(host_->context, "giltui.reading", 1u, book.empty() ? nullptr : book.data(), book.size());
 }
 
 void MenuWorld::restore_state() {
@@ -1192,13 +1260,6 @@ void MenuWorld::restore_state() {
         *size = 0;
         return host_->save_get_versioned(host_->context, old_name, out, cap, size, ver) && *size > 0;
     };
-    char cbuf[64] = {};
-    size_t csz = 0;
-    uint32_t cver = 0;
-    if (load("giltui.cname", "bloodui.cname", cbuf, sizeof(cbuf) - 1, &csz, &cver)) {
-        cbuf[std::min(csz, sizeof(cbuf) - 1)] = '\0';
-        char_name_ = cbuf;
-    }
     char abuf[128] = {};
     size_t asz = 0;
     uint32_t aver = 0;
@@ -1213,9 +1274,44 @@ void MenuWorld::restore_state() {
         qbuf[std::min(qsz, qbuf.size() - 1)] = '\0';
         deserialize_quest_history(std::string(qbuf.data(), std::min(qsz, qbuf.size() - 1)));
     }
+    char rbuf[96] = {}, cls[64] = {};
+    size_t rsz = 0;
+    uint32_t rver = 0;
+    int ability = -1, points = 0;
+    if (host_->save_get_versioned(host_->context, "giltui.reading", rbuf, sizeof(rbuf) - 1, &rsz, &rver) && rsz > 0 && rsz < sizeof(rbuf) &&
+        std::sscanf(rbuf, "%d %d %63s", &ability, &points, cls) == 3 && ability >= 0 && ability < kNumAbilities &&
+        BLSE_HOST_HAS(host_, give_item) && host_->give_item && !catalog_.item_meta(cls).upgrade_ability.empty()) { // still a book of this game
+        reading_ = {cls, ability, points, 60, 0};
+    }
+}
+
+void MenuWorld::finish_reading() {
+    if (reading_.frames > 0 && --reading_.frames % 5 != 0) return; // asking is a lot of work for every frame
+    auto snap = std::make_unique<MenuSnapshot>();
+    gather_snapshot(*snap);
+    if (std::all_of(std::begin(snap->attributes), std::end(snap->attributes), [](uint8_t v) { return v == 0; })) { // no character yet
+        reading_.frames = std::max(reading_.frames, 5);
+        return;
+    }
+    const bool learned = snap->abilities[reading_.ability] > reading_.points;
+    if (!learned) {
+        if (reading_.frames > 0) return;
+        if (!host_->give_item(host_->context, 1, reading_.book.c_str())) { reading_.frames = 60; return; } // no room: again in a moment
+        gather_snapshot(*snap);
+    } else {
+        copy_str(snap->book_read, sizeof(snap->book_read), reading_.book.c_str());
+    }
+    snap->seq_ack = reading_.seq;
+    snap->ack_ok = learned ? 1 : 0;
+    if (!learned) copy_str(snap->error, sizeof(snap->error), "Could not use item.");
+    reading_ = {};
+    persist_state();
+    if (on_deferred_snap_) on_deferred_snap_(*snap);
+    else send_snapshot(*snap);
 }
 
 void MenuWorld::on_world_frame() {
+    if (reading_.ability >= 0) finish_reading();
     if (deferred_snap_frames_ <= 0) return;
     --deferred_snap_frames_;
     if (deferred_snap_frames_ > 0) return;
@@ -1250,11 +1346,9 @@ void MenuWorld::gather_snapshot(MenuSnapshot& out) {
             const std::string low_n = to_lower(pnbuf);
             if (low_n != "unnamed" && low_n != "player") {
                 resolved_name = pnbuf;
-                char_name_ = resolved_name;
             }
         }
     }
-    if (resolved_name.empty()) resolved_name = char_name_;
     if (resolved_name.empty() && host_ && BLSE_HOST_HAS(host_, cvar_get) && host_->cvar_get) {
         char nbuf[48] = {};
         size_t nsz = 0;
@@ -1486,6 +1580,29 @@ void MenuWorld::handle_request(const MenuRequestMsg& req, MenuSnapshot& snap) {
                 ok = false;
             }
             if (!ok) err = "This item cannot be dropped.";
+        } else if (op == MenuOp::ReadBook) {
+            // Checked again here, as the world has it now. The book goes by its name: the game's own command takes a
+            // place in the inventory, and one that has changed would cost another item.
+            ok = false;
+            if (reading_.ability < 0) {
+                auto now = std::make_unique<MenuSnapshot>();
+                gather_snapshot(*now);
+                TraitRules rules;
+                rules.refresh(host_, *now);
+                const BookCheck book = check_book(catalog_.item_meta(req.classname), *now, rules, catalog_.feat_rule(kResearchFeat));
+                if (book.state == BookState::Readable && BLSE_HOST_HAS(host_, remove_item) && host_->remove_item && host_->give_item &&
+                    host_->console_command && host_->remove_item(host_->context, 1, req.classname, 1) > 0) {
+                    char cmd[96];
+                    std::snprintf(cmd, sizeof(cmd), "vstats get %s 1", kAbilityDefs[book.ability].internal_name); // one point, free
+                    ok = host_->console_command(host_->context, cmd) != 0;
+                    // Not even taken by the console: the next frame gives the book back.
+                    reading_ = {req.classname, book.ability, now->abilities[book.ability], ok ? 60 : 0, req.seq};
+                    persist_state();
+                }
+                if (!ok) err = "Could not use item.";
+            } else if (to_lower(req.classname) != to_lower(reading_.book)) { // one at a time; a second click on the same one is no error
+                err = "You are still reading another book.";
+            }
         } else if (op == MenuOp::UpgradeStat) {
             // Buy stat ranks via VTMB's native `vstats buy <stat> 1` console command
             // (exact same path used by vanilla CharEditStatsPanel).
