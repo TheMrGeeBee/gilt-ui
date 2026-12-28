@@ -144,6 +144,7 @@ std::vector<KvTok> tokenize_kv(const char* text) {
 
 // Strictly Python 2.1 compatible (vampire_python21.dll): no ternary expressions (2.5+)
 // and no nested lexical closures (2.2+ default).
+// The player's fields are named base_intimidate and base_computers, unlike the traits (intimidation, computer).
 const char* kPythonMenuHelper =
     "def _giltui_g(p, n, d=0):\n"
     "    try:\n"
@@ -188,7 +189,7 @@ const char* kPythonMenuHelper =
     "        for s in ('strength','dexterity','stamina','charisma','manipulation','appearance','perception','intelligence','wits'):\n"
     "            a_list.append(str(_giltui_gb(p, s, 1)))\n"
     "        b_list = []\n"
-    "        for s in ('brawl','dodge','intimidation','subterfuge','firearms','melee','security','stealth','computer','finance','investigation','academics'):\n"
+    "        for s in ('brawl','dodge','intimidate','subterfuge','firearms','melee','security','stealth','computers','finance','investigation','academics'):\n"
     "            b_list.append(str(_giltui_gb(p, s, 0)))\n"
     "        d_list = []\n"
     "        for s in ('animalism','auspex','celerity','dementation','dominate','fortitude','obfuscate','potence','presence','protean','thaumaturgy'):\n"
@@ -289,6 +290,8 @@ void TraitRules::refresh(const BLSE_HostAPI* host, const MenuSnapshot& snap) {
         if (!host->player_trait(host->context, name, -1, &t)) return;
         r.known = true;
         r.max = std::clamp(t.buy_max, 0, kMaxRank);
+        r.limit = r.max;
+        r.bonus = std::clamp(std::max(0, t.value) - std::max(0, t.base), -kMaxRank, kMaxRank);
         // In the split's window the snapshot and the game's sheet can be a moment apart: from the lower one on.
         int priced = t.base; // the rank t.cost is for
         for (int rank = std::clamp(t.base, 0, std::max(0, points)); rank < r.max; ++rank) {
@@ -313,6 +316,16 @@ int TraitRules::max_rank(int kind, int index) const {
     if (rules_[static_cast<size_t>(s)].known) return rules_[static_cast<size_t>(s)].max;
     if (kind == 0 && index == 5 && nosferatu_) return 0; // a Nosferatu's Appearance stays at 0
     return kind == 3 ? 10 : 5;
+}
+
+int TraitRules::limit(int kind, int index) const {
+    const int s = slot(kind, index);
+    return s >= 0 && rules_[static_cast<size_t>(s)].known ? rules_[static_cast<size_t>(s)].limit : max_rank(kind, index);
+}
+
+int TraitRules::bonus(int kind, int index) const {
+    const int s = slot(kind, index);
+    return s < 0 ? 0 : rules_[static_cast<size_t>(s)].bonus;
 }
 
 int TraitRules::cost(int kind, int index, int rank) const {
@@ -705,15 +718,22 @@ void MenuCatalog::parse_stat_help(const char* text) {
             if (stat_help_.find(cur_internal) == stat_help_.end()) {
                 stat_help_[cur_internal] = v;
             }
-        } else if (kl.size() == 10 && kl.rfind("helptexth", 0) == 0 &&
-                   kl[9] >= '1' && kl[9] <= '5' && !cur_internal.empty()) {
-            const int lvl = kl[9] - '0';
-            // Format in stats.txt: "Level 3: Vision of Death" (distinct power) vs "Level 3:" (passive/scaling).
-            const size_t colon = v.find(':');
-            if (colon != std::string::npos) {
-                std::string pwr = trim_copy(v.substr(colon + 1));
-                if (!pwr.empty() && disc_powers_[cur_internal][static_cast<size_t>(lvl)].empty()) {
-                    disc_powers_[cur_internal][static_cast<size_t>(lvl)] = std::move(pwr);
+        } else if (!cur_internal.empty() && !v.empty() && (kl.rfind("helptexth", 0) == 0 || kl.rfind("helptextl", 0) == 0)) {
+            const int level = std::atoi(kl.c_str() + 9);
+            if (level >= 1) {
+                LevelHelp& help = stat_level_help_[cur_internal + " " + std::to_string(level)];
+                std::string& part = kl[8] == 'h' ? help.title : help.text;
+                if (part.empty()) part = trim_copy(v);
+            }
+            if (kl.size() == 10 && kl[8] == 'h' && kl[9] >= '1' && kl[9] <= '5') {
+                const int lvl = kl[9] - '0';
+                // Format in stats.txt: "Level 3: Vision of Death" (distinct power) vs "Level 3:" (passive/scaling).
+                const size_t colon = v.find(':');
+                if (colon != std::string::npos) {
+                    std::string pwr = trim_copy(v.substr(colon + 1));
+                    if (!pwr.empty() && disc_powers_[cur_internal][static_cast<size_t>(lvl)].empty()) {
+                        disc_powers_[cur_internal][static_cast<size_t>(lvl)] = std::move(pwr);
+                    }
                 }
             }
         }
@@ -893,16 +913,17 @@ const FeatRule& feat_rule_of(const MenuCatalog* catalog, int feat) {
     return catalog ? catalog->feat_rule(feat) : standard[static_cast<size_t>(feat)];
 }
 
-int feat_sum(const MenuSnapshot& snap, const FeatRule& rule) {
+int feat_sum(const MenuSnapshot& snap, const FeatRule& rule, const TraitRules* rules) {
+    auto with_effects = [&](int kind, int i, int points) { return std::max(0, points + (rules ? rules->bonus(kind, i) : 0)); };
     int sum = rule.armor ? snap.armor_rating : 0;
-    for (int i : rule.attributes) sum += snap.attributes[i];
-    for (int i : rule.abilities) sum += snap.abilities[i];
-    for (int i : rule.disciplines) sum += snap.disciplines[i];
+    for (int i : rule.attributes) sum += with_effects(0, i, snap.attributes[i]);
+    for (int i : rule.abilities) sum += with_effects(1, i, snap.abilities[i]);
+    for (int i : rule.disciplines) sum += with_effects(2, i, snap.disciplines[i]);
     return sum;
 }
 
-int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule) {
-    return snap.feats[feat] >= 0 ? static_cast<int>(snap.feats[feat]) : feat_sum(snap, rule);
+int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule, const TraitRules* rules) {
+    return snap.feats[feat] >= 0 ? static_cast<int>(snap.feats[feat]) : feat_sum(snap, rule, rules);
 }
 
 std::vector<int> character_disciplines(const MenuSnapshot& snap) {
@@ -1273,6 +1294,25 @@ std::string MenuCatalog::stat_help_text(const std::string& internal_name) const 
     return "A core Kindred trait governing your rolls and capabilities in the World of Darkness.";
 }
 
+int feat_gain(const FeatRule& rule, int kind, int index) {
+    if (kind < 0 || kind > 2) return 0;
+    const std::vector<int>& parts = kind == 0 ? rule.attributes : kind == 1 ? rule.abilities : rule.disciplines;
+    return static_cast<int>(std::count(parts.begin(), parts.end(), index));
+}
+
+bool MenuCatalog::has_stat_help(const std::string& internal_name) const {
+    return stat_help_.count(to_lower(internal_name)) != 0;
+}
+
+LevelHelp MenuCatalog::stat_level_help(const std::string& internal_name, int level) const {
+    const auto it = stat_level_help_.find(to_lower(internal_name) + " " + std::to_string(level));
+    if (it == stat_level_help_.end()) return {};
+    LevelHelp help = it->second;
+    while (!help.title.empty() && (help.title.back() == ':' || help.title.back() == ' ')) help.title.pop_back(); // "Level 3:"
+    if (help.title.empty()) help.title = std::to_string(level);
+    return help;
+}
+
 // ---------------------------------------------------------------------------
 // World-side snapshot & action handler
 // ---------------------------------------------------------------------------
@@ -1361,6 +1401,14 @@ void MenuWorld::handle_item_equipped(const char* item_class) {
     }
 }
 
+void MenuWorld::handle_item_unequipped(const char* item_class) {
+    // Another armor may have been put on first, and what goes with a level that ends is still worn in the next.
+    if (item_class && !map_name_.empty() && to_lower(item_class) == to_lower(last_worn_armor_)) {
+        last_worn_armor_.clear();
+        persist_state();
+    }
+}
+
 void MenuWorld::handle_quest_changed(const char* quest_title, int state_id) {
     if (!quest_title || !quest_title[0] || state_id <= 0) return;
     std::string key = to_lower(quest_title);
@@ -1423,6 +1471,9 @@ void MenuWorld::persist_state() {
     if (!last_worn_armor_.empty()) {
         host_->save_set_versioned(host_->context, "giltui.armor", 1u,
                                   last_worn_armor_.data(), last_worn_armor_.size());
+    } else { // none worn: an earlier one must not come back, not from the old name either
+        host_->save_set_versioned(host_->context, "giltui.armor", 1u, nullptr, 0);
+        host_->save_set_versioned(host_->context, "bloodui.armor", 1u, nullptr, 0);
     }
     std::string qh = serialize_quest_history();
     if (!qh.empty()) {
@@ -1761,8 +1812,11 @@ void MenuWorld::handle_request(const MenuRequestMsg& req, MenuSnapshot& snap) {
                 err = "You do not have this book.";
             } else if (!safe_ab.empty() && BLSE_HOST_HAS(host_, python_eval) && host_->python_eval && host_->python_exec) {
                 // Verify live Research feat and base ability rank on the world player, then BumpStat + remove book.
-                // The game's Python is 2.1: no "a if b else c".
-                const std::string expr = "(lambda p: p and '%d,%d' % (int(p.CalcFeat('research')), int(getattr(p, 'base_" + safe_ab + "', getattr(p, '" + safe_ab + "', 0)))) or '')(FindPlayer())";
+                // The game's Python is 2.1: no "a if b else c". Python fields for computer/intimidation are computers/intimidate.
+                std::string py_ab = safe_ab;
+                if (py_ab == "computer") py_ab = "computers";
+                else if (py_ab == "intimidation") py_ab = "intimidate";
+                const std::string expr = "(lambda p: p and '%d,%d' % (int(p.CalcFeat('research')), int(getattr(p, 'base_" + py_ab + "', getattr(p, '" + py_ab + "', 0)))) or '')(FindPlayer())";
                 char rbuf[64] = {};
                 size_t rsz = 0;
                 int research_val = 0, ab_rank = 0;

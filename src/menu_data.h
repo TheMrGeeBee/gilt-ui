@@ -230,10 +230,14 @@ public:
     int max_rank(int kind, int index) const;
     // Experience for the step from `rank` up; 0 when there is none (what cannot be bought further ends at max_rank).
     int cost(int kind, int index, int rank) const;
+    // What effects (the History, clothes, Blood Buff) add to the bought points, or take away. Limits and prices do not count it.
+    int bonus(int kind, int index) const;
+    // The most the bought points can be, whether or not the next one is for sale.
+    int limit(int kind, int index) const;
 private:
     static constexpr int kTraits = kNumAttributes + kNumAbilities + kNumDisciplines + 1;
     static int slot(int kind, int index);
-    struct Rule { bool known = false; int max = 0; std::array<int, kMaxRank> cost{}; };
+    struct Rule { bool known = false; int max = 0; int bonus = 0; int limit = 0; std::array<int, kMaxRank> cost{}; };
     std::array<Rule, kTraits> rules_{};
     bool nosferatu_ = false;
 };
@@ -243,6 +247,7 @@ int player_blood_max(const BLSE_HostAPI* host, int fallback);
 
 // What a feat is made of (vdata/system/feats.txt). The order is that of MenuSnapshot::feats.
 constexpr int kNumFeats = 14;
+constexpr int kResearchFeat = 9;
 struct FeatRule {
     std::vector<int> attributes, abilities, disciplines; // indexes into the k...Defs
     bool armor = false;
@@ -257,10 +262,20 @@ const char* python_menu_helper_source();
 std::array<FeatRule, kNumFeats> default_feat_rules();
 class MenuCatalog;
 const FeatRule& feat_rule_of(const MenuCatalog* catalog, int feat); // the standard one without a catalog
-int feat_sum(const MenuSnapshot& snap, const FeatRule& rule);        // what the points give, without effects
-int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule); // the game's own number, or that sum when it is not known
+// What the points give; with `rules` also what effects add to those traits.
+int feat_sum(const MenuSnapshot& snap, const FeatRule& rule, const TraitRules* rules = nullptr);
+int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule, const TraitRules* rules = nullptr); // the game's own number, or that sum when it is not known
 // The character's disciplines, also those without a point yet, in the order of kDisciplineDefs.
 std::vector<int> character_disciplines(const MenuSnapshot& snap);
+
+// How many points one more point of a trait gives the feat (kind: 0 attribute, 1 ability, 2 discipline); 0: none.
+int feat_gain(const FeatRule& rule, int kind, int index);
+
+// What the game says about one level of a discipline (stats.txt): "Level 3: Sleep" and what it does.
+struct LevelHelp {
+    std::string title, text;
+    bool empty() const { return text.empty(); }
+};
 
 // Screen-side static data cache (reads vdata once through BLSE read_file + item_info).
 class MenuCatalog {
@@ -275,6 +290,8 @@ public:
     const QuestDef* find_quest(const std::string& title) const;
     std::string localized_map_name(const std::string& map_name) const;
     std::string stat_help_text(const std::string& internal_name) const;
+    bool has_stat_help(const std::string& internal_name) const;
+    LevelHelp stat_level_help(const std::string& internal_name, int level) const; // empty if the game says nothing
     // Display name and per-level power name (1..5) from vdata/system/stats.txt (HelpTextH1..H5).
     std::string discipline_display_name(const std::string& internal_name) const;
     std::string discipline_power_name(const std::string& internal_name, int level) const;
@@ -324,6 +341,7 @@ private:
     std::unordered_map<std::string, size_t> quest_index_;
     std::unordered_map<std::string, std::string> map_names_;
     std::unordered_map<std::string, std::string> stat_help_;
+    std::unordered_map<std::string, LevelHelp> stat_level_help_; // "dominate 3"
     std::unordered_map<std::string, std::string> stat_display_names_;
     std::unordered_map<std::string, std::array<std::string, 6>> disc_powers_; // index 1..5
     std::vector<HistoryDef> histories_;
@@ -351,6 +369,7 @@ public:
     void handle_game_loaded();
     void handle_chargen_finished(const char* char_name);
     void handle_item_equipped(const char* item_class);
+    void handle_item_unequipped(const char* item_class);
     void handle_quest_changed(const char* quest_title, int state_id);
     void on_world_frame();
 

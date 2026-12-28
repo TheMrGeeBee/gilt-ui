@@ -12,6 +12,7 @@
 #include "mcm.h"
 #include "screen_transition.h"
 #include "hud_screen.h"
+#include "progress_guard.h"
 #include "menu_data.h"
 #include "menu_suite.h"
 #include "barter_screen.h"
@@ -298,7 +299,8 @@ int BLSE_CALL mock_hud_focus(void*, const char*) { return 1; }
 int BLSE_CALL mock_save_set_versioned(void* ctx, const char* key, uint32_t, const void* data, size_t size) {
     auto* m = ms(ctx);
     if (!key) return 0;
-    if (!data || size == 0) { m->save_records.erase(key); return 1; }
+    if (!data && size == 0) { m->save_records.erase(key); return 1; } // as BLSE: only NULL removes
+    if (!data) return 0;
     m->save_records[key] = std::string(static_cast<const char*>(data), size);
     return 1;
 }
@@ -763,6 +765,16 @@ void test_hud_states_and_dump_previews() {
     CHECK((kPartsMask & BLSE_HUD_PART_FEED) == 0);
     CHECK((kPartsMask & BLSE_HUD_PART_FRENZY) == 0);
     CHECK((kPartsMask & BLSE_HUD_PART_BOSS_HEALTH) == 0);
+
+    // The game's lockpicking bar: only states it has a text for, and never one that was switched on from outside.
+    CHECK(giltui::progress_bar_may_paint(true, 0x01 | 0x04));   // picking a lock
+    CHECK(giltui::progress_bar_may_paint(true, 0x01 | 0x20));   // arming explosives
+    CHECK(giltui::progress_bar_may_paint(true, 0x01 | 0x80));   // zombies
+    CHECK(giltui::progress_bar_may_paint(false, 0x04 | 0x08));  // unlocked, fading out
+    CHECK(!giltui::progress_bar_may_paint(true, 0x00));         // the black screen
+    CHECK(!giltui::progress_bar_may_paint(true, 0x01));
+    CHECK(!giltui::progress_bar_may_paint(false, 0x00));
+    CHECK(!giltui::progress_bar_may_paint(true, 0x04 | 0x08));  // ended, then switched on again
 }
 
 bool read_test_disk_file(const std::string& path, std::string& out) {
@@ -1238,6 +1250,9 @@ void test_menu_suite_and_dump_previews() {
         CHECK(std::strstr(py_src, "'base_' + n") != nullptr);
         CHECK(std::strstr(py_src, "_giltui_gb(p, s, 1)") != nullptr);
         CHECK(std::strstr(py_src, "_giltui_gb(p, s, 0)") != nullptr);
+        // The game's fields are base_intimidate and base_computers: under the trait names both read as 0
+        CHECK(std::strstr(py_src, "'dodge','intimidate','subterfuge'") != nullptr);
+        CHECK(std::strstr(py_src, "'stealth','computers','finance'") != nullptr);
 
         // Real Unofficial_Patch traiteffects000.txt TraitEffectGroup schema
         giltui::MenuCatalog cat;
@@ -1332,6 +1347,77 @@ void test_menu_suite_and_dump_previews() {
         auto snap_ld_p = std::make_unique<giltui::MenuSnapshot>();
         mw_ld.handle_request(req_cg, *snap_ld_p);
         CHECK(std::strcmp(snap_ld_p->char_name, "Elena Vance") == 0);
+        // Armor that comes off is not worn any more, also in the next save
+        {
+            auto worn = [&](giltui::MenuWorld& w) {
+                auto now = std::make_unique<giltui::MenuSnapshot>();
+                w.handle_request(req_cg, *now);
+                return std::string(now->worn_armor);
+            };
+            mw_cg.handle_item_equipped("item_a_lt_leather");
+            CHECK(worn(mw_cg) == "item_a_lt_leather");
+            mw_cg.handle_item_unequipped("item_w_knife");
+            CHECK(worn(mw_cg) == "item_a_lt_leather");
+            mw_cg.handle_item_equipped("item_a_body_armor");   // a change of armor, either way round
+            mw_cg.handle_item_unequipped("item_a_lt_leather");
+            CHECK(worn(mw_cg) == "item_a_body_armor");
+            mw_cg.handle_item_unequipped("item_a_body_armor");
+            CHECK(worn(mw_cg).empty());
+            mw_cg.handle_item_equipped("item_a_lt_leather");
+            mw_cg.handle_level_shutdown();
+            mw_cg.handle_item_unequipped("item_a_lt_leather"); // the level goes, not the armor
+            mw_cg.handle_level_init("la_hub_1");
+            CHECK(worn(mw_cg) == "item_a_lt_leather");
+            mw_cg.handle_item_unequipped("item_a_lt_leather");
+            save_mock.save_records["bloodui.armor"] = "item_a_lt_cloth";
+            mw_cg.handle_before_save();
+            CHECK(save_mock.save_records.count("giltui.armor") == 0 && save_mock.save_records.count("bloodui.armor") == 0);
+            giltui::MenuWorld after;
+            after.init(&save_host, BLSE_SPLIT_NONE);
+            after.handle_game_loaded();
+            CHECK(worn(after).empty());
+        }
+        // StudyBook must query Python's base_computers / base_intimidate (not base_computer / base_intimidation)
+        {
+            static std::string seen_eval, seen_exec;
+            seen_eval.clear(); seen_exec.clear();
+            MockHostState bk_mock;
+            BLSE_HostAPI bk_host = make_mock_host(bk_mock);
+            bk_host.read_file = [](void*, const char* path, char* buf, size_t cap, size_t* sz) -> int {
+                if (!path || !std::strstr(path, "item_p_research_lg_computers")) return 0;
+                const char* txt = "WeaponData\n{\n\"upgrade_ability\" \"computer\"\n\"grade\" \"low\"\n\"knowledge_min\" \"2\"\n}\n";
+                const size_t n = std::strlen(txt);
+                std::memcpy(buf, txt, std::min(cap, n));
+                *sz = n;
+                return 1;
+            };
+            bk_host.item_count = [](void*, uint32_t, const char*) -> int { return 1; };
+            bk_host.python_eval = [](void*, const char* expr, char* buf, size_t cap, size_t* sz) -> int {
+                if (expr && std::strstr(expr, "CalcFeat('research')")) {
+                    seen_eval = expr;
+                    const char* out = "5,1";
+                    std::memcpy(buf, out, std::min(cap, std::strlen(out)));
+                    *sz = std::strlen(out);
+                    return 1;
+                }
+                return 0;
+            };
+            bk_host.python_exec = [](void*, const char* code) -> int {
+                if (code && std::strstr(code, "BumpStat")) seen_exec = code;
+                return 1;
+            };
+            bk_host.remove_item = [](void*, uint32_t, const char*, int) -> int { return 1; };
+            giltui::MenuWorld mw_bk;
+            mw_bk.init(&bk_host, BLSE_SPLIT_NONE);
+            giltui::MenuRequestMsg req_bk{};
+            req_bk.op = static_cast<int32_t>(giltui::MenuOp::StudyBook);
+            std::snprintf(req_bk.classname, sizeof(req_bk.classname), "item_p_research_lg_computers");
+            auto snap_bk = std::make_unique<giltui::MenuSnapshot>();
+            mw_bk.handle_request(req_bk, *snap_bk);
+            CHECK(snap_bk->ack_ok == 1);
+            CHECK(seen_eval.find("base_computers") != std::string::npos);
+            CHECK(seen_exec.find("BumpStat('computer', 1)") != std::string::npos);
+        }
         // A save from when the mod was called BloodUI: its values are found under the old names
         MockHostState old_mock;
         BLSE_HostAPI old_host = make_mock_host(old_mock);
@@ -2147,6 +2233,94 @@ void test_creation_and_dump_previews() {
     cc.on_hud_hover("cc.tp.charisma");
     frames(v, 30);
     dump_elements_json(mock, "build/preview_creation_traits.json");
+
+    // A discipline: its description and one of its levels, from stats.txt when the game's sheet says nothing
+    {
+        giltui::MenuCatalog cat;
+        cat.parse_stat_help("\"InternalName\" \"Presence\"\n\"HelpText\" \"About presence.\"\n\"HelpTextH1\" \"Level 1: Awe\"\n"
+                            "\"HelpTextL1\" \"One.\"\n\"HelpTextL2\" \"Two.\"\n\"HelpTextL3\" \"Three.\"\n\"HelpTextL4\" \"Four.\"\n"
+                            "\"InternalName\" \"Wits\"\n\"HelpText\" \"About wits.\"\n");
+        giltui::CreationView d = v;
+        d.catalog = &cat;
+        d.values["presence"] = 2;
+        d.pool_disc = 1;
+        const auto shows = [&](const char* id, const char* text, const char* caption) {
+            cc.on_hud_hover(id);
+            frames(d, 2);
+            check_all_elements_in_bounds(mock, "creation, a discipline");
+            return mock.elements["cc.t.lt"].text == text && mock.elements["cc.t.lc"].text == caption && mock.elements["cc.t.db"].text == "About presence.";
+        };
+        CHECK(shows("cc.tr.presence", "Two.", "CURRENT RANK"));
+        CHECK(mock.elements.count("cc.t.fk") == 0);
+        CHECK(shows("cc.tc.presence.2", "Two.", "CURRENT RANK"));
+        CHECK(shows("cc.tc.presence.1", "One.", "LEARNED"));
+        CHECK(shows("cc.tc.presence.3", "Three.", "NEXT RANK"));
+        CHECK(shows("cc.tp.presence", "Three.", "NEXT RANK"));
+        CHECK(shows("cc.tm.presence", "Two.", "CURRENT RANK"));
+        d.pool_disc = 5;
+        CHECK(shows("cc.tc.presence.4", "Four.", "NOT LEARNED"));
+        d.values["presence"] = 0;
+        CHECK(shows("cc.tr.presence", "One.", "NEXT RANK"));
+        cc.on_hud_hover("cc.tr.wits");
+        frames(d, 2);
+        CHECK(mock.elements["cc.t.db"].text == "About wits." && mock.elements.count("cc.t.fk") == 1 && mock.elements.count("cc.t.lt") == 0);
+        cc.on_hud_hover("cc.tp.charisma");
+        frames(v, 2);
+    }
+
+    // A history's dot (Runaway: +1 Stealth) shows and counts for its feats, is not a spent point and cannot be sold;
+    // the next point is bought from there (the game's sheet takes a press on a filled dot as a sale).
+    {
+        giltui::CreationView h = v;
+        h.history = "Runaway";
+        h.values["stealth"] = 0;
+        frames(h, 2);
+        CHECK(mock.elements.count("cc.tcs.stealth.1f") == 0);
+        const int sneaking = giltui::creation_feat_value(giltui::feat_rule_of(nullptr, 6), h.values);
+        const auto drops = [&] {
+            int n = 0;
+            for (const auto& e : mock.elements) n += e.first.rfind("cc.dr.Skills.", 0) == 0;
+            return n;
+        };
+        const int drops_before = drops();
+        h.values["stealth"] = 1;
+        h.bonus["stealth"] = 1;
+        frames(h, 2);
+        CHECK(mock.elements.count("cc.tcs.stealth.1f") == 1 && mock.elements.count("cc.tcs.stealth.2f") == 0);
+        CHECK(giltui::creation_feat_value(giltui::feat_rule_of(nullptr, 6), h.values) == sneaking + 1);
+        CHECK(drops() == drops_before);
+        CHECK(cc.on_hud_click("cc.tm.stealth").kind == giltui::CreationAction::Kind::Denied);
+        const giltui::CreationAction buy = cc.on_hud_click("cc.tp.stealth");
+        CHECK(buy.kind == giltui::CreationAction::Kind::Dot && buy.arg == "stealth" && buy.value == 2);
+        h.values["stealth"] = 2;
+        frames(h, 2);
+        const giltui::CreationAction back = cc.on_hud_click("cc.tm.stealth");
+        CHECK(back.kind == giltui::CreationAction::Kind::Dot && back.value == 2);
+        // A history that takes a dot: the lower value is where the trait starts.
+        h.values["strength"] = 0;
+        h.bonus["strength"] = -1;
+        frames(h, 2);
+        CHECK(cc.on_hud_click("cc.tm.strength").kind == giltui::CreationAction::Kind::Denied);
+        // A history that limits a trait: nothing is bought past the limit, by + or by a click on a dot.
+        h.pool_abil[0] = 6;
+        h.pool_abil[2] = 3;
+        h.values["firearms"] = 0;
+        h.limits["firearms"] = 0;
+        h.values["melee"] = 0;
+        h.limits["melee"] = 2;
+        frames(h, 2);
+        CHECK(cc.on_hud_click("cc.tp.firearms").kind == giltui::CreationAction::Kind::Denied);
+        CHECK(cc.on_hud_click("cc.tc.firearms.3").kind == giltui::CreationAction::Kind::Denied);
+        const giltui::CreationAction capped = cc.on_hud_click("cc.tc.melee.5");
+        CHECK(capped.kind == giltui::CreationAction::Kind::Dot && capped.value == 2);
+        h.values["melee"] = 2;
+        frames(h, 2);
+        CHECK(cc.on_hud_click("cc.tp.melee").kind == giltui::CreationAction::Kind::Denied);
+        CHECK(cc.on_hud_click("cc.tm.melee").kind == giltui::CreationAction::Kind::Dot);
+        CHECK(cc.on_hud_click("cc.tc.security.3").value == 3);  // no limit given: up to the points there are
+        dump_elements_json(mock, "build/preview_creation_traits_history.json");
+        frames(v, 2);
+    }
 
     cc.on_hud_hover("");
     cc.set_step(giltui::CreationUI::kBegin);
@@ -2988,6 +3162,87 @@ void test_audit_regressions() {
         CHECK(mock.elements.count("ms.up.apply") == 1 && mock.elements.count("ms.up.reset") == 1);
         CHECK(mock.elements.count("ms.up.fv0") == 1 && mock.elements["ms.up.fv0"].text.find("1") != std::string::npos &&
               mock.elements["ms.up.fv0"].text.find("3") != std::string::npos); // Unarmed 1 -> 3 live preview.
+
+        // The feats the selected trait counts for stand out, and its + shows what a point would add
+        {
+            giltui::MenuSuite& m = menu;
+            const auto look = [&](const char* id) {
+                m.on_hud_hover(id);
+                canvas.begin_frame(vp);
+                m.update_and_draw(canvas, 0.016f);
+                canvas.end_frame();
+            };
+            const auto name_color = [&](int feat) { return mock.elements["ms.up.fn" + std::to_string(feat)].color; };
+            const auto value = [&](int feat) { return mock.elements["ms.up.fv" + std::to_string(feat)].text; };
+            CHECK(giltui::feat_gain(m.catalog().feat_rule(0), 0, 0) == 1 && giltui::feat_gain(m.catalog().feat_rule(0), 1, 0) == 1);
+            CHECK(giltui::feat_gain(m.catalog().feat_rule(0), 0, 1) == 0 && giltui::feat_gain(m.catalog().feat_rule(0), 3, 0) == 0);
+            m.reset_staged_upgrades();
+            look("ms.up.a0"); // Strength: Unarmed and Melee
+            CHECK(name_color(0) == name_color(1) && name_color(0) != name_color(2) && name_color(2) == name_color(13));
+            CHECK(value(0) == "1" && value(1) == "1");
+            look("ms.up.pa0");
+            CHECK(value(0) == "1 \xE2\x86\x92 2" && value(1) == "1 \xE2\x86\x92 2" && value(2).find("\xE2") == std::string::npos);
+            CHECK(m.staged_xp_spent() == 0); // only looked at
+            look("ms.up.h"); // Humanity: none of them
+            CHECK(name_color(0) == name_color(2));
+            CHECK(m.stage_upgrade(0, 0, +1) && m.stage_upgrade(1, 0, +1) && m.stage_upgrade(2, 0, +1) && m.stage_upgrade(3, 0, +1));
+            look("ms.up.pa1"); // no XP left: the + adds nothing
+            CHECK(value(5).find("\xE2") == std::string::npos);
+        }
+
+        // A selected discipline shows what its level and the next one do, in place of the feats
+        {
+            menu.catalog().parse_stat_help(
+                "\"InternalName\" \"Animalism\"\n\"HelpText\" \"About animals.\"\n"
+                "\"HelpTextH1\" \"Level 1: Nightwisp Ravens\"\n\"HelpTextH2\" \"Level 2:\" // a comment\n"
+                "\"HelpTextL1\" \"Ravens.\"\n\"HelpTextL2\" \"Wolves.\"\n\"HelpTextL3\" \"Bats.\"\n");
+            CHECK(menu.catalog().stat_level_help("Animalism", 1).title == "Level 1: Nightwisp Ravens");
+            CHECK(menu.catalog().stat_level_help("animalism", 2).title == "Level 2" && menu.catalog().stat_level_help("animalism", 2).text == "Wolves.");
+            CHECK(menu.catalog().stat_level_help("animalism", 0).empty() && menu.catalog().stat_level_help("animalism", 6).empty());
+            CHECK(menu.catalog().stat_help_text("animalism") == "About animals.");
+            const auto draw = [&]() {
+                canvas.begin_frame(vp);
+                menu.update_and_draw(canvas, 0.016f);
+                canvas.end_frame();
+                check_all_elements_in_bounds(mock, "upgrades, a discipline");
+            };
+            menu.on_hud_click("ms.up.d0", "MOUSE1", 0.0f, 0.0f);
+            draw();
+            CHECK(mock.elements["ms.up.lt1"].text == "Wolves." && mock.elements["ms.up.lt2"].text == "Bats."); // 1 and one staged
+            CHECK(mock.elements.count("ms.up.fv0") == 0 && mock.elements.count("ms.up.apply") == 1);
+            CHECK(menu.stage_upgrade(2, 0, -1));
+            draw();
+            CHECK(mock.elements["ms.up.lt1"].text == "Ravens." && mock.elements["ms.up.lt2"].text == "Wolves.");
+            CHECK(menu.stage_upgrade(2, 0, +1));
+            // Pointing at a dot shows that level: a learned one above, a later one below
+            const auto point = [&](int level) {
+                const RecordedEl dots = mock.elements["ms.up.dp0.pe"];
+                menu.on_mouse_move(0.0f, 0.0f, dots.x + dots.w * (static_cast<float>(level) - 0.5f) / 5.0f, dots.y + dots.h * 0.5f);
+                draw();
+            };
+            const auto shows = [&](const char* now, const char* now_cap, const char* next, const char* next_cap) {
+                return mock.elements["ms.up.lt1"].text == now && mock.elements["ms.up.lc1"].text == now_cap &&
+                       mock.elements["ms.up.lt2"].text == next && mock.elements["ms.up.lc2"].text == next_cap;
+            };
+            point(1); // one point, a second one staged
+            CHECK(shows("Ravens.", "LEARNED", "Bats.", "NEXT RANK") && mock.elements.count("ms.up.lp") == 1);
+            point(2);
+            CHECK(shows("Wolves.", "NEW RANK", "Bats.", "NEXT RANK"));
+            point(3);
+            CHECK(shows("Wolves.", "NEW RANK", "Bats.", "NEXT RANK"));
+            point(4); // nothing known about it
+            CHECK(shows("Wolves.", "NEW RANK", "Bats.", "NEXT RANK") && mock.elements.count("ms.up.lp") == 0);
+            CHECK(menu.stage_upgrade(2, 0, -1));
+            point(3);
+            CHECK(shows("Ravens.", "CURRENT RANK", "Bats.", "NOT LEARNED"));
+            menu.on_mouse_move(0.0f, 0.0f, 0.01f, 0.01f);
+            draw();
+            CHECK(shows("Ravens.", "CURRENT RANK", "Wolves.", "NEXT RANK") && mock.elements.count("ms.up.lp") == 0);
+            CHECK(menu.stage_upgrade(2, 0, +1));
+            menu.on_hud_click("ms.up.a0", "MOUSE1", 0.0f, 0.0f);
+            draw();
+            CHECK(mock.elements.count("ms.up.lt1") == 0 && mock.elements.count("ms.up.fv0") == 1); // the feats are back
+        }
 
         // Undo & Reset refund staged XP
         CHECK(menu.stage_upgrade(3, 0, -1));
@@ -5736,10 +5991,12 @@ void test_mcm_mod_folders() {
 // (issue 3).
 int g_trait_max = 9;       // as with the Generation mod on a strong generation
 bool g_traits_known = true;
+int g_finance_bonus = 0;
 int BLSE_CALL mock_player_trait(void*, const char* trait, int rank, BLSE_PlayerTrait* out) {
     if (!g_traits_known) return 0;
     const std::string name = trait;
     out->base = out->value = name == "strength" ? 5 : name == "brawl" ? 4 : name == "bloodpool" ? 7 : name == "auspex" ? -1 : 1;
+    if (name == "finance") { out->base = 0; out->value = g_finance_bonus; }
     out->max = name == "bloodpool" ? 50 : g_trait_max;
     out->buy_max = name == "appearance" ? 0 : name == "auspex" ? 3 : g_trait_max;
     const int from = rank < 0 ? out->base : rank;
@@ -5894,6 +6151,78 @@ void test_values_of_other_mods() {
         }
         CHECK(gems == 9 && glass.elements["ms.rs.dgo"].text == "/ 9");
         CHECK(glass.elements["ms.rs.hu2"].text == "/ 9"); // Humanity's limit in this test
+    }
+
+    // A History's point: shown on both sheets, not counted for prices or limits
+    {
+        constexpr int kFinance = 9;
+        CHECK(std::strcmp(giltui::kAbilityDefs[kFinance].internal_name, "finance") == 0);
+        for (int bonus : {1, -1, 0}) {
+            g_finance_bonus = bonus;
+            snap.abilities[kFinance] = 0;
+            MockHostState shown;
+            BLSE_HostAPI shown_host = make_mock_host(shown);
+            shown_host.player_trait = mock_player_trait;
+            giltui::UiCanvas page_canvas;
+            page_canvas.attach(&shown_host);
+            auto suite_p = std::make_unique<giltui::MenuSuite>();
+            suite_p->init(&shown_host, [](const giltui::MenuRequestMsg&) {}, nullptr);
+            suite_p->apply_snapshot(snap);
+            suite_p->set_open_for_preview(giltui::MenuTab::Upgrades);
+            CHECK(suite_p->stage_upgrade(1, kFinance, +1) && suite_p->staged_xp_spent() == 7); // the first point's price
+            page_canvas.begin_frame(vp);
+            suite_p->update_and_draw(page_canvas, 0.016f);
+            page_canvas.end_frame();
+            int bonus_dots = 0;
+            for (const auto& kv : shown.elements)
+                if (kv.first.size() > 3 && kv.first.compare(kv.first.size() - 3, 3, ".pb") == 0) ++bonus_dots;
+            CHECK(bonus_dots == (bonus > 0 ? 1 : 0));
+
+            giltui::TraitRules with;
+            with.refresh(&shown_host, snap);
+            // A feat the game gave no value for: the total counts what its parts show
+            giltui::FeatRule haggle;
+            haggle.abilities = {kFinance};
+            const int8_t told = snap.feats[13];
+            snap.feats[13] = -1;
+            CHECK(giltui::feat_value(snap, 13, haggle, &with) == std::max(0, bonus) && giltui::feat_value(snap, 13, haggle) == 0);
+            CHECK(giltui::feat_sum(snap, haggle, &with) == std::max(0, bonus));
+            snap.feats[13] = 6; // the game's own value stands
+            CHECK(giltui::feat_value(snap, 13, haggle, &with) == 6);
+            snap.feats[13] = -1;
+            {
+                giltui::RoseSheet glass_sheet;
+                giltui::RoseSheet::Page p;
+                p.snap = &snap;
+                p.rules = &with;
+                p.clan = "Brujah";
+                p.font_display = p.font_text = p.font_caps = "Tahoma";
+                p.still = true;
+                page_canvas.begin_frame(vp);
+                glass_sheet.draw(page_canvas, p, 1.0f, 0.05f);
+                page_canvas.end_frame();
+                const int parts = giltui::feat_sum(snap, giltui::feat_rule_of(nullptr, 13), &with);
+                CHECK(shown.elements["ms.rs.fv13"].text == std::to_string(parts));
+                CHECK(parts == giltui::feat_sum(snap, giltui::feat_rule_of(nullptr, 13)) + std::max(0, bonus));
+            }
+            snap.feats[13] = told;
+            CHECK(with.bonus(1, kFinance) == std::max(0, bonus) && with.bonus(1, 0) == 0 && with.bonus(9, 0) == 0);
+            giltui::RoseSheet rose;
+            giltui::RoseSheet::Page page;
+            page.snap = &snap;
+            page.rules = &with;
+            page.clan = "Brujah";
+            page.font_display = page.font_text = page.font_caps = "Tahoma";
+            page.still = page.as_list = true;
+            page_canvas.begin_frame(vp);
+            rose.draw(page_canvas, page, 1.0f, 0.05f);
+            page_canvas.end_frame();
+            int row = -1;
+            for (const auto& kv : shown.elements)
+                if (kv.first.rfind("ms.rs.la", 0) == 0 && kv.second.text == "Finance") row = std::atoi(kv.first.c_str() + 8);
+            CHECK(row >= 0 && shown.elements["ms.rs.lx" + std::to_string(row)].text == (bonus > 0 ? "1" : "0"));
+        }
+        g_finance_bonus = 0;
     }
 
     // One process: each purchase is answered by a snapshot before the next one is sent

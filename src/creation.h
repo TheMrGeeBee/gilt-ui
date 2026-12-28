@@ -52,7 +52,9 @@ struct CreationView {
     int pool_abil[4] = {-1, -1, -1, -1};  // total, talents, skills, knowledges
     int pool_disc = -1;
     std::vector<std::string> disciplines;  // the clan's (the sheet's visible ones)
-    std::map<std::string, int> values;     // stat -> dots (from the world poll)
+    std::map<std::string, int> values;     // stat -> dots as the game's sheet shows them: bought ones and the history's
+    std::map<std::string, int> bonus;      // stat -> how many of those are not bought (a history's +1; may be negative)
+    std::map<std::string, int> limits;     // stat -> the most it can be raised to (a history may lower it); not listed: 5
     bool values_known = false;
     const MenuCatalog* catalog = nullptr;  // what the feats are made of
     bool have_acc = false;                 // Advanced Character Creation is loaded
@@ -110,14 +112,16 @@ private:
                      bool enabled, float a);
     void draw_trait_row(UiCanvas& canvas, const CreationView& v, const std::string& stat, const char* label,
                         const char* icon, float x, float cy, float a);
-    void draw_cells(UiCanvas& canvas, const char* prefix, const std::string& stat, int value, int base, int preview,
+    void draw_cells(UiCanvas& canvas, const char* prefix, const std::string& stat, int value, int bonus, int limit, int preview,
                     float x, float cy, float cell_w, float cell_h, float a, bool clickable);
     void draw_drops(UiCanvas& canvas, const std::string& pool, int left, int total, float x, float cy, float a);
     float hot(const std::string& id);
     void add_hit(const std::string& id, CreationAction act) { hits_[id] = std::move(act); }
     std::vector<std::string> missing(const CreationView& v) const;
     int value_of(const CreationView& v, const std::string& stat) const;
-    int base_of(const std::string& stat) const;
+    int bonus_of(const CreationView& v, const std::string& stat) const;
+    int base_of(const CreationView& v, const std::string& stat) const;  // the lowest it can be sold to
+    int max_of(const CreationView& v, const std::string& stat) const;   // the highest it can be bought to
     int pool_for(const CreationView& v, const std::string& stat) const;  // points left where `stat` spends
     std::string pool_name(const std::string& stat) const;
     int pool_spent(const CreationView& v, const std::string& stat) const;

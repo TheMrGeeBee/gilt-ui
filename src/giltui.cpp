@@ -23,6 +23,7 @@
 #include "menu_chrome.h"
 #include "menu_data.h"
 #include "menu_suite.h"
+#include "progress_guard.h"
 #include "screen_transition.h"
 #include "ui_kit.h"
 #include "ui_primitives.h"
@@ -246,7 +247,10 @@ struct GiltUiState {
     bool cc_has_last_answer = false;
     bool cc_name_input = false;    // GiltUI's name field (a BLSE input) is up
     float cc_empty_log = 0.0f;     // throttles the "sheet not readable" log line
-    std::map<std::string, int> cc_values;  // the player's dots (world poll)
+    std::map<std::string, int> cc_values;  // the player's dots with effects, as the game's sheet shows them
+    std::map<std::string, int> cc_limits;  // the highest each can be bought to (a history may lower it; empty: unknown)
+    std::string cc_traits_log;             // the bonuses and limits logged last
+    std::map<std::string, int> cc_bonus;   // how many of them come from effects (the chosen history)
     bool cc_values_known = false;
     float cc_poll_timer = 0.0f;
     std::string cc_info_want, cc_info_sent;
@@ -1313,6 +1317,8 @@ int current_menu_input_flags() {
     return g.host->menu_input_flags(g.host->context);
 }
 
+bool g_prog_bar_guarded = false; // install_progress_bar_guard
+
 int desired_hud_parts_mask() {
     if (!g.enabled || !g.hide_vanilla_hud || g.bridge.snapshot().in_level == 0) return 0;
     const int dialog_part = own_dialog_box() ? BLSE_HUD_PART_DIALOG : 0;
@@ -1323,7 +1329,7 @@ int desired_hud_parts_mask() {
         ? (BLSE_HUD_PART_BARTER | BLSE_HUD_PART_MONEY) : 0;
     const int use_icon_part = g.hide_use_icons ? kGiltUiUseIconPartsMask : 0;
     const int status_part = g.hide_status_notices ? BLSE_HUD_PART_STATUS_EFFECTS : 0;
-    const int prog_part = (g.host && BLSE_HOST_HAS(g.host, hud_live_state) && g.host->hud_live_state)
+    const int prog_part = (g_prog_bar_guarded && g.host && BLSE_HOST_HAS(g.host, hud_live_state) && g.host->hud_live_state)
         ? BLSE_HUD_PART_PROGRESS : 0;
     if (g.menu.is_open()) return g.menu.hud_parts_mask_while_open() | dialog_part | sub_part | popup_part | quest_part | barter_part | use_icon_part | status_part | prog_part;
     const bool own_list = g.host && BLSE_HOST_HAS(g.host, weapon_selection) && g.host->weapon_selection;
@@ -2147,7 +2153,7 @@ void run_menu_click() {
 constexpr const char* kCreationStage = "materials/giltui/creation/stage.jpg";
 constexpr const char* kCreationStageWide = "materials/giltui/creation/stage_wide.jpg";
 constexpr const char* kTopicCcQuery = "giltui.cc_q";        // window -> world: send the player's dots
-constexpr const char* kTopicCcValues = "giltui.cc_a";       // world -> window: "v,v,v,..." (traits, then disciplines)
+constexpr const char* kTopicCcValues = "giltui.cc_a";       // world -> window: "v,v,v,..." (traits, then disciplines; bought, then with effects)
 constexpr const char* kTopicToAcc = "giltui.creation";      // "on", "off", "appearance" (open the studio)
 constexpr const char* kTopicFromAcc = "acc.creation";        // "ready", "open", "closed"
 
@@ -2169,7 +2175,13 @@ std::string cc_poll_world() {
     if (!BLSE_HOST_HAS(g.host, python_eval) || !g.host->python_exec || !g.host->python_eval) return "";
     if (!ready) {
         std::string names;
-        for (int i = 0; i < giltui::kCreationTraitCount; ++i) names += std::string("'") + giltui::kCreationTraits[i].stat + "',";
+        for (int i = 0; i < giltui::kCreationTraitCount; ++i) {
+            // The player's fields for these two are not named like the traits.
+            std::string field = giltui::kCreationTraits[i].stat;
+            if (field == "intimidation") field = "intimidate";
+            else if (field == "computer") field = "computers";
+            names += "'" + field + "',";
+        }
         for (int i = 0; i < 11; ++i) names += std::string("'") + giltui::kDisciplineNames[i] + "',";
         const std::string src =
             "def _giltui_cc_poll():\n"
@@ -2177,17 +2189,23 @@ std::string cc_poll_world() {
             "        p = FindPlayer()\n"
             "        if not p: return ''\n"
             "        out = []\n"
+            "        full = []\n"
             "        for s in (" + names + "):\n"
-            "            v = 0\n"
+            "            v = None\n"
+            "            w = None\n"
             "            try:\n"
             "                v = int(getattr(p, 'base_' + s))\n"
             "            except:\n"
-            "                try:\n"
-            "                    v = int(getattr(p, s))\n"
-            "                except:\n"
-            "                    v = 0\n"
+            "                pass\n"
+            "            try:\n"
+            "                w = int(getattr(p, s))\n"
+            "            except:\n"
+            "                pass\n"
+            "            if v is None: v = w or 0\n"
+            "            if w is None: w = v\n"
             "            out.append(str(v))\n"
-            "        return ','.join(out)\n"
+            "            full.append(str(w))\n"
+            "        return ','.join(out + full)\n"
             "    except:\n"
             "        return ''\n";
         ready = g.host->python_exec(g.host->context, src.c_str()) == 1;
@@ -2202,6 +2220,19 @@ std::string cc_poll_world() {
     return buf;
 }
 
+const char* cc_stat_name(int i) {
+    return i < giltui::kCreationTraitCount ? giltui::kCreationTraits[i].stat : giltui::kDisciplineNames[i - giltui::kCreationTraitCount];
+}
+
+// A history gives its dots as an effect: they are in `value`, not in the bought `base`. The game's sheet shows
+// `value`, and its dots buy and sell from there.
+void cc_set_value(const char* stat, int base, int value) {
+    base = std::max(0, base);  // -1: a Discipline the character does not have
+    value = std::max(0, value);
+    g.cc_values[stat] = value;
+    g.cc_bonus[stat] = value - base;
+}
+
 void cc_apply_values(const std::string& csv) {
     std::vector<int> vals;
     const char* p = csv.c_str();
@@ -2211,13 +2242,46 @@ void cc_apply_values(const std::string& csv) {
         if (!c) break;
         p = c + 1;
     }
-    if (static_cast<int>(vals.size()) < giltui::kCreationTraitCount + 11) return;
-    for (int i = 0; i < giltui::kCreationTraitCount; ++i) g.cc_values[giltui::kCreationTraits[i].stat] = vals[static_cast<size_t>(i)];
-    for (int i = 0; i < 11; ++i) g.cc_values[giltui::kDisciplineNames[i]] = vals[static_cast<size_t>(giltui::kCreationTraitCount + i)];
+    const size_t n = static_cast<size_t>(giltui::kCreationTraitCount + 11);
+    if (vals.size() < n * 2) return;
+    for (size_t i = 0; i < n; ++i) cc_set_value(cc_stat_name(static_cast<int>(i)), vals[i], vals[n + i]);
     g.cc_values_known = true;
 }
 
+// The dots from the game's own sheet (BLSE 0.8.3, also in the split's window). False: ask the world's Python.
+bool cc_read_sheet_values() {
+    if (!BLSE_HOST_HAS(g.host, player_trait) || !g.host->player_trait) return false;
+    const int n = giltui::kCreationTraitCount + 11;
+    std::vector<BLSE_PlayerTrait> traits(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        BLSE_PlayerTrait& t = traits[static_cast<size_t>(i)];
+        t.struct_size = sizeof(t);
+        if (!g.host->player_trait(g.host->context, cc_stat_name(i), -1, &t)) return false;
+    }
+    for (int i = 0; i < n; ++i) cc_set_value(cc_stat_name(i), traits[static_cast<size_t>(i)].base, traits[static_cast<size_t>(i)].value);
+    g.cc_values_known = true;
+    // The game's sheet refuses to buy past buy_max. No answer above 0 at all: not known, so nothing is held back.
+    g.cc_limits.clear();
+    if (std::any_of(traits.begin(), traits.end(), [](const BLSE_PlayerTrait& t) { return t.buy_max > 0; }))
+        for (int i = 0; i < n; ++i)
+            if (i < giltui::kCreationTraitCount || traits[static_cast<size_t>(i)].base >= 0)
+                g.cc_limits[cc_stat_name(i)] = traits[static_cast<size_t>(i)].buy_max;
+    std::string line;
+    for (const auto& b : g.cc_bonus)
+        if (b.second != 0) line += " " + b.first + (b.second > 0 ? " +" : " ") + std::to_string(b.second);
+    for (const auto& l : g.cc_limits)
+        if (l.second != 5) line += " " + l.first + " max " + std::to_string(l.second);
+    if (line != g.cc_traits_log) {
+        g.cc_traits_log = line;
+        if (g.host->log) g.host->log(("GiltUI: creation: not bought or limited:" + (line.empty() ? std::string(" nothing") : line)).c_str());
+    }
+    return true;
+}
+
 void cc_request_values() {
+    if (cc_read_sheet_values()) return;
+    g.cc_limits.clear();  // the world's Python does not tell them: those of the history before must not stay
+    g.cc_traits_log.clear();
     if (g.bridge.split_role() == BLSE_SPLIT_SCREEN && g.bridge.split_linked()) {
         if (BLSE_HOST_HAS(g.host, split_send) && g.host->split_send) g.host->split_send(g.host->context, kTopicCcQuery, "1", 1);
     } else {
@@ -2402,6 +2466,8 @@ size_t cc_read_sheet(giltui::CreationView& v, const giltui::UiViewport& vp) {
     v.info_stat = g.cc_info_sent;
     v.catalog = &g.menu.catalog();
     v.values = g.cc_values;
+    v.bonus = g.cc_bonus;
+    v.limits = g.cc_limits;
     v.values_known = g.cc_values_known;
 
     // The game's own sheet goes: its backgrounds and header hidden, its pages and fog moved off screen
@@ -2749,6 +2815,8 @@ bool cc_frame(float dt) {
             cc_request_values();
         }
         g.cc_view.values = g.cc_values;
+        g.cc_view.bonus = g.cc_bonus;
+        g.cc_view.limits = g.cc_limits;
         g.cc_view.values_known = g.cc_values_known;
         if (BLSE_HOST_HAS(g.host, chargen_can_accept) && g.host->chargen_can_accept) {
             g.cc_view.can_accept = g.host->chargen_can_accept(g.host->context) ? 1 : 0;
@@ -2784,6 +2852,9 @@ void BLSE_CALL on_chargen_event(const char* topic, const void* payload, size_t s
         g.cc_answers = 0;
         g.cc_step.clear();
         g.cc_values.clear();
+        g.cc_bonus.clear();
+        g.cc_limits.clear();
+        g.cc_traits_log.clear();
         g.cc_values_known = false;
         if (g.bridge.is_screen_active() && front_on()) g.transition.start_out(0.06f, 0.56f);
     } else if (std::strcmp(topic, BLSE_MSG_CHARGEN_STEP) == 0) {
@@ -4542,7 +4613,7 @@ void screen_frame(float dt) {
                 fv.ratio = ls.feeding_ratio;
                 fv.blood = ls.feeding_blood;
                 fv.max_blood = ls.feeding_max;
-                pv.active = (ls.progress_active != 0);
+                pv.active = g_prog_bar_guarded && ls.progress_active != 0; // else the game's own bar shows
                 pv.percent = ls.progress_percent;
                 pv.difficulty = ls.progress_difficulty;
                 pv.failed = ls.progress_failed;
@@ -4857,6 +4928,43 @@ void install_sign_view_hook() {
                                                    : "GiltUI: tutorial popups level the camera (the game's code differs)");
 }
 
+// ---- The game's hidden lockpicking bar must not come back without a text (see progress_guard.h)
+constexpr const char* kProgPaintPattern =
+    "83 EC 60 53 56 8B F1 8B 06 FF 90 AC 01 00 00 84 C0 8B CE 75 0B E8 ?? ?? ?? ?? 5E 5B 83 C4 60 C3 E8 ?? ?? ?? ?? "
+    "84 C0 0F 84 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 6A 01 8B 11 FF 92 A4 00 00 00 8A 86 7D 01 00 00";
+typedef void(__fastcall* ProgPaintFn)(void*, void*);
+ProgPaintFn g_original_prog_paint = nullptr;
+bool g_prog_paint_tried = false;
+
+bool prog_bar_may_paint(void* bar) {
+    __try {
+        unsigned char* b = static_cast<unsigned char*>(bar);
+        if (giltui::progress_bar_may_paint(b[giltui::kOffProgActive] != 0, b[giltui::kOffProgFlags])) return true;
+        for (int i = 0; i < 3; ++i) b[giltui::kOffProgActive + i] = 0; // off, as the game left it
+        *reinterpret_cast<float*>(b + giltui::kOffProgAlpha) = 0.0f;
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void __fastcall hook_prog_paint(void* bar, void* edx) {
+    if (bar && prog_bar_may_paint(bar)) g_original_prog_paint(bar, edx);
+}
+void install_progress_bar_guard() {
+    if (g_prog_paint_tried || !g.host || !g.bridge.is_screen_active() || !BLSE_HOST_HAS(g.host, find_pattern) ||
+        !g.host->hook_function || !g.host->find_pattern) return;
+    g_prog_paint_tried = true; // once per engine start
+    void* target = nullptr;
+    int r = g.host->find_pattern(g.host->context, "client.dll", kProgPaintPattern, &target);
+    if (r == 1 && target) {
+        static const unsigned char expected[5] = {0x83, 0xEC, 0x60, 0x53, 0x56};
+        void* original = nullptr;
+        r = g.host->hook_function(g.host->context, target, expected, sizeof(expected), reinterpret_cast<void*>(&hook_prog_paint), &original);
+        if (r == BLSE_HOOK_OK) g_original_prog_paint = reinterpret_cast<ProgPaintFn>(original);
+    } else r = 0;
+    g_prog_bar_guarded = r == BLSE_HOOK_OK;
+    if (g.host->log) g.host->log(g_prog_bar_guarded ? "GiltUI: the game's lockpicking bar is guarded while hidden"
+                                                    : "GiltUI: the game's own lockpicking bar stays (the game's code differs)");
+}
+
 // ---- Dropped items stay on the ground
 // A dropped item can be touched again after 1.5 seconds. If the player still has one of the same stackable
 // kind (blood packs, melee weapons that stack), the touch alone put it back into the stack: what was dropped
@@ -5072,6 +5180,7 @@ void BLSE_CALL on_level_init(const char*, const void* payload, size_t size, void
         load_language();
         if (g.enabled) g.menu.catalog().ensure_loaded(); // quests, stats, descriptions: once, not when the menu first opens
     }
+    install_progress_bar_guard();
     install_sign_view_hook();
     install_item_touch_hook();
     install_item_drop_hook();
@@ -5144,6 +5253,8 @@ void BLSE_CALL on_engine_restart(const char*, const void*, size_t, void*) {
     g.applied_disc_list_hidden = false;
     g.pad.release_all_gameplay(g.host);
     g_sign_start_tried = false; // vampire.dll is new
+    g_prog_paint_tried = false; // and client.dll
+    g_prog_bar_guarded = false;
     g_melee_check_tried = false;
     g_item_touch_tried = false;
     g_item_drop_tried = false;
@@ -5268,7 +5379,15 @@ void BLSE_CALL on_equip(const char*, const void* p, size_t s, void*) {
         g.menu_world.handle_item_equipped(cls);
     }
 }
-void BLSE_CALL on_unequip(const char*, const void* p, size_t s, void*) { g.bridge.handle_item_unequipped(p, s); }
+void BLSE_CALL on_unequip(const char*, const void* p, size_t s, void*) {
+    g.bridge.handle_item_unequipped(p, s);
+    char owner[32] = {}, cls[64] = {};
+    giltui::parse_nul_field(p, s, 0, owner, sizeof(owner));
+    giltui::parse_nul_field(p, s, 2, cls, sizeof(cls));
+    if (g.bridge.is_world_active() && std::strcmp(owner, "player") == 0 && cls[0]) {
+        g.menu_world.handle_item_unequipped(cls);
+    }
+}
 void BLSE_CALL on_item_add(const char*, const void* p, size_t s, void*) { g.bridge.handle_item_added(p, s); }
 void BLSE_CALL on_quest(const char*, const void* p, size_t s, void*) {
     g.bridge.handle_quest_changed(p, s);

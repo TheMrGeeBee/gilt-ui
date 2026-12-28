@@ -291,7 +291,7 @@ void draw_pips(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float 
 }
 
 void draw_pips_staged(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float x, float y, float pip_h_ref,
-                      int base_val, int staged_val, int max_pips, float alpha, int z) {
+                      int base_val, int staged_val, int max_pips, float alpha, int z, int bonus_val) {
     const int b = std::clamp(base_val, 0, max_pips);
     const int tot = std::clamp(base_val + std::max(0, staged_val), 0, max_pips);
     const float total_w = mf.dw(static_cast<float>(max_pips) * pip_h_ref);
@@ -318,9 +318,19 @@ void draw_pips_staged(UiCanvas& canvas, const MenuFrame& mf, const char* prefix,
         canvas.sprite(id, chrome::kAtlasPath, x + total_w * f0, y, total_w * (f1 - f0), pip_h,
                       mul_alpha(0xFFFFFFFFu, alpha), z + 2, 0.0f, false, u0, uv.v0, u1, uv.v1);
     }
-    const int over = std::max(0, base_val - max_pips);
-    const int over_all = std::max(0, base_val + std::max(0, staged_val) - max_pips);
-    if (over_all > 0) draw_pips_over(canvas, prefix, x, y, total_w, pip_h, over, over_all - over, max_pips, alpha, z + 3);
+    const int all = std::clamp(tot + std::max(0, bonus_val), 0, max_pips);
+    if (all > tot) {
+        const float f0 = static_cast<float>(tot) / static_cast<float>(max_pips);
+        const float f1 = static_cast<float>(all) / static_cast<float>(max_pips);
+        const auto& uv = chrome::k_pip_over;
+        std::snprintf(id, sizeof(id), "%s.pb", prefix);
+        canvas.sprite(id, chrome::kAtlasPath, x + total_w * f0, y, total_w * (f1 - f0), pip_h,
+                      mul_alpha(0xFFFFFFFFu, alpha), z + 2, 0.0f, false, uv.u0 + (uv.u1 - uv.u0) * f0, uv.v0, uv.u0 + (uv.u1 - uv.u0) * f1, uv.v1);
+    }
+    const int points = base_val + std::max(0, staged_val);
+    const int over_staged = std::max(0, points - max_pips) - std::max(0, base_val - max_pips);
+    const int over_all = std::max(0, points + std::max(0, bonus_val) - max_pips);
+    if (over_all > 0) draw_pips_over(canvas, prefix, x, y, total_w, pip_h, over_all - over_staged, over_staged, max_pips, alpha, z + 3);
 }
 
 void draw_flat_rail(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float x0, float x1, float cy,

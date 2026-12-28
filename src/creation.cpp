@@ -325,10 +325,21 @@ int CreationUI::value_of(const CreationView& v, const std::string& stat) const {
     return it != v.values.end() ? it->second : -1;
 }
 
-int CreationUI::base_of(const std::string& stat) const {
+int CreationUI::bonus_of(const CreationView& v, const std::string& stat) const {
+    const auto it = v.bonus.find(stat);
+    return it != v.bonus.end() ? it->second : 0;
+}
+
+int CreationUI::base_of(const CreationView& v, const std::string& stat) const {
+    int start = 1;  // an attribute and a clan discipline start with a dot
     for (int i = 0; i < kCreationTraitCount; ++i)
-        if (stat == kCreationTraits[i].stat) return kCreationTraits[i].group < 3 ? 1 : 0;
-    return 1;  // a clan discipline starts with a dot
+        if (stat == kCreationTraits[i].stat) start = kCreationTraits[i].group < 3 ? 1 : 0;
+    return std::max(0, start + bonus_of(v, stat));  // a history's dot was not bought, so it cannot be sold
+}
+
+int CreationUI::max_of(const CreationView& v, const std::string& stat) const {
+    const auto it = v.limits.find(stat);
+    return it != v.limits.end() ? std::clamp(it->second, 0, 5) : 5;
 }
 
 int CreationUI::pool_for(const CreationView& v, const std::string& stat) const {
@@ -385,8 +396,8 @@ CreationAction CreationUI::trait_step(const std::string& stat, int dir) {
     if (cur < 0) return {};
     focus_stat_ = stat;
     if (dir > 0) {
-        if (cur >= 5) {
-            hint_ = lang::fill("%s is at maximum (5).", {lang::tr(trait_label(stat))});
+        if (cur >= max_of(v, stat)) {
+            hint_ = lang::fill("%s is at maximum (%s).", {lang::tr(trait_label(stat)), std::to_string(max_of(v, stat))});
             hint_t_ = 2.0f;
             return {CreationAction::Kind::Denied, stat, 0};
         }
@@ -400,7 +411,7 @@ CreationAction CreationUI::trait_step(const std::string& stat, int dir) {
         undo_.push_back({stat, cur});
         return {CreationAction::Kind::Dot, stat, cur + 1};
     }
-    if (cur <= base_of(stat)) {
+    if (cur <= base_of(v, stat)) {
         hint_ = lang::fill("%s cannot go lower.", {lang::tr(trait_label(stat))});
         hint_t_ = 2.0f;
         return {CreationAction::Kind::Denied, stat, 0};
@@ -1169,32 +1180,31 @@ int CreationUI::pool_spent(const CreationView& v, const std::string& stat) const
     int spent = 0;
     if (group < 6) {
         for (int i = 0; i < kCreationTraitCount; ++i)
-            if (kCreationTraits[i].group == group) spent += std::max(0, value_of(v, kCreationTraits[i].stat) - base_of(kCreationTraits[i].stat));
+            if (kCreationTraits[i].group == group) spent += std::max(0, value_of(v, kCreationTraits[i].stat) - base_of(v, kCreationTraits[i].stat));
     } else {
         for (const std::string& d : v.disciplines)
-            if (const char* s = discipline_stat(d)) spent += std::max(0, value_of(v, s) - base_of(s));
+            if (const char* s = discipline_stat(d)) spent += std::max(0, value_of(v, s) - base_of(v, s));
     }
     return spent;
 }
 
 int CreationUI::hover_target(const CreationView& v, const std::string& stat) const {
     if (stat.empty() || trait_of_id(hovered_) != stat) return -1;
-    const int value = value_of(v, stat), base = base_of(stat), pool = pool_for(v, stat);
+    const int value = value_of(v, stat), base = base_of(v, stat), pool = pool_for(v, stat), limit = max_of(v, stat);
     if (value < 0) return -1;
     int target = -1;
-    if (starts(hovered_, "cc.tp.")) target = (value < 5 && pool != 0) ? value + 1 : -1;
+    if (starts(hovered_, "cc.tp.")) target = (value < limit && pool != 0) ? value + 1 : -1;
     else if (starts(hovered_, "cc.tm.")) target = value > base ? value - 1 : -1;
     else if (starts(hovered_, "cc.tc.")) {
         const int k = std::atoi(hovered_.c_str() + hovered_.rfind('.') + 1);
-        if (k > value) target = pool == 0 ? -1 : std::min(k, pool > 0 ? value + pool : k);
+        if (k > value) target = pool == 0 || value >= limit ? -1 : std::min({k, limit, pool > 0 ? value + pool : k});
         else target = std::max(base, k == value ? value - 1 : k);
     }
     return target == value ? -1 : target;
 }
 
-void CreationUI::draw_cells(UiCanvas& canvas, const char* prefix, const std::string& stat, int value, int base, int preview,
+void CreationUI::draw_cells(UiCanvas& canvas, const char* prefix, const std::string& stat, int value, int bonus, int limit, int preview,
                             float x, float cy, float cw, float ch, float a, bool clickable) {
-    (void)base;
     (void)cw;
     (void)ch;
     const MenuFrame mf(canvas.viewport());
@@ -1216,7 +1226,7 @@ void CreationUI::draw_cells(UiCanvas& canvas, const char* prefix, const std::str
     for (int k = 1; k <= 5; ++k) {
         const float px = x + kPitch * static_cast<float>(k - 1);
         std::snprintf(id, sizeof(id), "%s.%de", prefix, k);
-        draw_pip_slice(id, chrome::k_pip_empty, k - 1, px, a, kZ + 5);
+        draw_pip_slice(id, chrome::k_pip_empty, k - 1, px, k > limit ? a * 0.25f : a, kZ + 5); // faint: out of reach
 
         const bool is_buy_preview  = (preview > value && k > value && k <= preview);
         const bool is_sell_preview = (preview >= 0 && preview < value && k > preview && k <= value);
@@ -1226,7 +1236,8 @@ void CreationUI::draw_cells(UiCanvas& canvas, const char* prefix, const std::str
         } else if (value >= k) {
             std::snprintf(id, sizeof(id), "%s.%df", prefix, k);
             const float fa = is_sell_preview ? (0.34f + 0.24f * (0.5f + 0.5f * std::sin(clock_ * 6.0f))) : 1.0f;
-            draw_pip_slice(id, chrome::k_pip_filled, k - 1, px, a * fa, kZ + 6);
+            // The dots a history gives are gold, after the bought ones (as the game's sheet: cm_Bubble_Bonus).
+            draw_pip_slice(id, k > value - bonus ? chrome::k_pip_pending : chrome::k_pip_filled, k - 1, px, a * fa, kZ + 6);
         }
         if (clickable) {
             std::snprintf(id, sizeof(id), "cc.tc.%s.%d", stat.c_str(), k);
@@ -1264,7 +1275,7 @@ void CreationUI::draw_trait_row(UiCanvas& canvas, const CreationView& v, const s
                                 float x, float cy, float a) {
     const MenuFrame mf(canvas.viewport());
     const int value = value_of(v, stat);
-    const int base = base_of(stat);
+    const int base = base_of(v, stat);
     const std::string rid = "cc.tr." + stat, pid = "cc.tp." + stat, mid = "cc.tm." + stat;
     // One active row: the one the mouse last pointed at, or the keyboard's (they are the same trait).
     const bool focused = focus_stat_ == stat;
@@ -1292,11 +1303,11 @@ void CreationUI::draw_trait_row(UiCanvas& canvas, const CreationView& v, const s
 
     // What a click here would do, shown on the cells first (only what can really happen).
     const int preview = hover_target(v, stat);
-    draw_cells(canvas, ("cc.tcs." + stat).c_str(), stat, std::max(0, value), base, preview, x + 143.0f, cy, 15.0f, 10.0f, a, value >= 0);
+    draw_cells(canvas, ("cc.tcs." + stat).c_str(), stat, std::max(0, value), bonus_of(v, stat), max_of(v, stat), preview, x + 143.0f, cy, 15.0f, 10.0f, a, value >= 0);
 
     // Steppers on either side of the cells (shown with the active row), and the number.
     const float sa = a * show * (value >= 0 ? 1.0f : 0.0f);
-    const bool can_buy = value >= 0 && value < 5 && pool_for(v, stat) != 0;
+    const bool can_buy = value >= 0 && value < max_of(v, stat) && pool_for(v, stat) != 0;
     const bool can_sell = value > base;
     atlas_sprite(canvas, (mid + ".s").c_str(), cc_art::k_step_minus, mf.x(x + 120.0f), mf.y(cy - 9.0f), mf.dw(18.0f), mf.dh(18.0f),
                  mul_alpha(0xFFFFFFFFu, sa * (can_sell ? (0.75f + 0.25f * hot(mid)) : 0.25f)), kZ + 6);
@@ -1316,6 +1327,18 @@ void CreationUI::draw_trait_row(UiCanvas& canvas, const CreationView& v, const s
         canvas.text(id, num, mf.x(x + 274.0f), mf.y(cy), mul_alpha(ncol, a), mf.font(18.5f), text_face_, 700, 0, 2, 1, kZ + 5);
     }
 }
+
+namespace {
+// The largest size (ref px) from `size` down to 12.5 at which a wrapped text is not higher than `room`.
+float size_to_fit(const UiCanvas& canvas, const MenuFrame& mf, const std::string& text, const char* face, float size, float w, float room,
+                  float spacing) {
+    for (; size > 12.5f; size -= 0.5f) {
+        float tw = 0.0f, th = 0.0f;
+        if (!canvas.measure_text(text.c_str(), mf.font(size), face, 400, 0, tw, th, mf.dw(w), spacing) || th <= mf.dh(room)) break;
+    }
+    return size;
+}
+}  // namespace
 
 void CreationUI::draw_traits(UiCanvas& canvas, const CreationView& v, float a) {
     const MenuFrame mf(canvas.viewport());
@@ -1383,40 +1406,76 @@ void CreationUI::draw_traits(UiCanvas& canvas, const CreationView& v, float a) {
     const std::string stat = focus_stat_.empty() ? v.info_stat : focus_stat_;
     const int cur = value_of(v, stat);
     const int target = hover_target(v, stat);
+    // A discipline: one level in place of the feats. The one whose dot is pointed at, the one + would buy, or the current one.
+    LevelHelp level;
+    int level_no = 0;
+    if (v.catalog && cur >= 0 && discipline_stat(trait_label(stat))) {
+        level_no = cur;
+        if (trait_of_id(hovered_) == stat) {
+            if (starts(hovered_, "cc.tc.")) level_no = std::atoi(hovered_.c_str() + hovered_.rfind('.') + 1);
+            else if (starts(hovered_, "cc.tp.") && target > cur) level_no = target;
+        }
+        level = v.catalog->stat_level_help(stat, level_no);
+        if (level.empty() && level_no == 0) level = v.catalog->stat_level_help(stat, level_no = 1);
+    }
+    // Both halves then hold a text: they are nearer to equal.
+    const float div = level.empty() ? 592.0f : 526.0f;
+    const float text_w = div - 24.0f - L, right_x = div + 24.0f;
     canvas.box("cc.t.dhr", mf.x(L), mf.y(706.0f), mf.dw(R - L), mf.dh(1.0f), mul_alpha(kHair, a), 0, kZ + 3);
-    canvas.box("cc.t.dvr", mf.x(592.0f), mf.y(720.0f), mf.dw(1.0f), mf.dh(170.0f), mul_alpha(kHair, a), 0, kZ + 3);
+    canvas.box("cc.t.dvr", mf.x(div), mf.y(720.0f), mf.dw(1.0f), mf.dh(170.0f), mul_alpha(kHair, a), 0, kZ + 3);
     if (!stat.empty()) {
         canvas.text("cc.t.dn", upper(trait_label(stat)).c_str(), mf.x(L), mf.y(734.0f), mul_alpha(kBone, a), mf.font(18.0f), caps_face_, 700, 0, 0, 1,
                     kZ + 4);
         if (cur >= 0) {
             char buf[24];
-            if (target >= 0) std::snprintf(buf, sizeof(buf), "%d  \xE2\x86\x92  %d / 5", cur, target);
-            else std::snprintf(buf, sizeof(buf), "%d / 5", cur);
-            canvas.text("cc.t.dv", buf, mf.x(568.0f), mf.y(734.0f), mul_alpha(target >= 0 && target < cur ? kRose : kGiltHi, a), mf.font(18.0f),
+            if (target >= 0) std::snprintf(buf, sizeof(buf), "%d  \xE2\x86\x92  %d / %d", cur, target, max_of(v, stat));
+            else std::snprintf(buf, sizeof(buf), "%d / %d", cur, max_of(v, stat));
+            canvas.text("cc.t.dv", buf, mf.x(div - 24.0f), mf.y(734.0f), mul_alpha(target >= 0 && target < cur ? kRose : kGiltHi, a), mf.font(18.0f),
                         text_face_, 700, 0, 2, 1, kZ + 4);
         }
     }
-    const ClipRect clip{true, mf.x(L), mf.y(752.0f), mf.dw(472.0f), mf.dh(142.0f)};
+    const ClipRect clip{true, mf.x(L), mf.y(752.0f), mf.dw(text_w), mf.dh(142.0f)};
     // Pointing at a + that cannot buy: say why, quietly.
     std::string why;
     const bool buy_hover = starts(hovered_, "cc.tp.") ||
                            (starts(hovered_, "cc.tc.") && std::atoi(hovered_.c_str() + hovered_.rfind('.') + 1) > cur);
     if (buy_hover && trait_of_id(hovered_) == stat && cur >= 0 && target < 0) {
-        if (cur >= 5) why = lang::fill("%s is at maximum (5).", {lang::tr(trait_label(stat))});
+        if (cur >= max_of(v, stat)) why = lang::fill("%s is at maximum (%s).", {lang::tr(trait_label(stat)), std::to_string(max_of(v, stat))});
         else why = no_points(pool_name(stat), pool_for(v, stat) + pool_spent(v, stat) == 0);
     }
+    // The game's sheet is asked for a trait's description; what stats.txt says stands in for it, and is
+    // preferred for a discipline, whose levels are shown beside it.
+    std::string about;
     const auto desc = trait_desc_.find(stat);
+    if (desc != trait_desc_.end()) about = desc->second;
+    if (v.catalog && (about.empty() || !level.empty()) && v.catalog->has_stat_help(stat)) about = v.catalog->stat_help_text(stat);
     if (hint_t_ > 0.0f || !why.empty()) {
         const std::string& msg = hint_t_ > 0.0f ? hint_ : why;
         canvas.text("cc.t.db", msg.c_str(), mf.x(L), mf.y(758.0f), mul_alpha(hint_t_ > 0.0f ? kAlarm : kRose, a * (hint_t_ > 0.0f ? std::min(1.0f, hint_t_ / 0.3f) : 1.0f)),
-                    mf.font(18.0f), text_face_, 400, BLSE_FONT_ITALIC, 0, 0, kZ + 4, mf.dw(472.0f), 1.15f, false, clip);
-    } else if (desc != trait_desc_.end()) {
-        canvas.text("cc.t.db", desc->second.c_str(), mf.x(L), mf.y(758.0f), mul_alpha(kMuted, a), mf.font(17.5f), text_face_, 400, 0, 0, 0, kZ + 4,
-                    mf.dw(472.0f), 1.15f, false, clip);
+                    mf.font(18.0f), text_face_, 400, BLSE_FONT_ITALIC, 0, 0, kZ + 4, mf.dw(text_w), 1.15f, false, clip);
+    } else if (!about.empty()) {
+        canvas.text("cc.t.db", about.c_str(), mf.x(L), mf.y(758.0f), mul_alpha(kMuted, a),
+                    mf.font(size_to_fit(canvas, mf, about, text_face_, 17.5f, text_w, 136.0f, 1.15f)), text_face_, 400, 0, 0, 0, kZ + 4,
+                    mf.dw(text_w), 1.15f, false, clip);
     } else if (stat.empty()) {
         canvas.text("cc.t.db", "Hover over a trait to view its description. Click the dots or use + / - to spend or refund points.",
                     mf.x(L), mf.y(758.0f), mul_alpha(kDim, a), mf.font(17.5f), text_face_, 400, BLSE_FONT_ITALIC, 0, 0, kZ + 4, mf.dw(472.0f), 1.15f,
                     false, clip);
+    }
+    if (!level.empty()) {
+        const char* caption = level_no < cur ? "LEARNED" : level_no == cur ? "CURRENT RANK"
+            : level_no == cur + 1 && cur < max_of(v, stat) ? "NEXT RANK" : "NOT LEARNED";
+        const int cap_px = mf.font(12.5f);
+        const float room = R - right_x - 16.0f - text_w_ref(canvas, mf, lang::upper(lang::tr(std::string(caption))).c_str(), cap_px, caps_face_, 700);
+        const std::string title = lang::upper(level.title);
+        canvas.text("cc.t.ln", title.c_str(), mf.x(right_x), mf.y(734.0f), mul_alpha(level_no > cur ? kGiltHi : kBone, a),
+                    fit_px(canvas, mf, title.c_str(), 15.0f, caps_face_, 700, room), caps_face_, 700, 0, 0, 1, kZ + 4);
+        canvas.text("cc.t.lc", caption, mf.x(R), mf.y(734.0f), mul_alpha(kCaption, a), cap_px, caps_face_, 700, 0, 2, 1, kZ + 4);
+        const ClipRect level_clip{true, mf.x(right_x), mf.y(752.0f), mf.dw(R - right_x), mf.dh(142.0f)};
+        canvas.text("cc.t.lt", level.text.c_str(), mf.x(right_x), mf.y(758.0f), mul_alpha(kMuted, a),
+                    mf.font(size_to_fit(canvas, mf, level.text, text_face_, 17.5f, R - right_x, 136.0f, 1.15f)), text_face_, 400, 0, 0, 0, kZ + 4,
+                    mf.dw(R - right_x), 1.15f, false, level_clip);
+        return;
     }
     canvas.text("cc.t.fk", "AFFECTED FEATS", mf.x(616.0f), mf.y(734.0f), mul_alpha(kCaption, a), mf.font(12.5f), caps_face_, 700, 0, 0, 1, kZ + 4);
     int shown = 0;
@@ -1527,7 +1586,7 @@ void CreationUI::draw_begin(UiCanvas& canvas, const CreationView& v, float a) {
     std::vector<Best> best;
     for (int i = 0; i < kCreationTraitCount; ++i) {
         const int val = value_of(v, kCreationTraits[i].stat);
-        const int raised = val - base_of(kCreationTraits[i].stat);
+        const int raised = val - base_of(v, kCreationTraits[i].stat) + bonus_of(v, kCreationTraits[i].stat);
         if (val >= 2 || raised > 0) best.push_back({val, raised, i});
     }
     std::stable_sort(best.begin(), best.end(), [](const Best& p, const Best& q) {
@@ -1539,7 +1598,7 @@ void CreationUI::draw_begin(UiCanvas& canvas, const CreationView& v, float a) {
         std::snprintf(id, sizeof(id), "cc.b.s%dn", static_cast<int>(i));
         canvas.text(id, t.label, mf.x(kInL), mf.y(y), mul_alpha(kMuted, a), mf.font(19.0f), text_face_, 400, 0, 0, 1, kZ + 4);
         std::snprintf(id, sizeof(id), "cc.b.s%dc", static_cast<int>(i));
-        draw_cells(canvas, id, t.stat, best[i].value, base_of(t.stat), -1, 372.0f, y, 15.0f, 10.0f, a, false);
+        draw_cells(canvas, id, t.stat, best[i].value, bonus_of(v, t.stat), max_of(v, t.stat), -1, 372.0f, y, 15.0f, 10.0f, a, false);
         char num[8];
         std::snprintf(num, sizeof(num), "%d", best[i].value);
         std::snprintf(id, sizeof(id), "cc.b.s%dv", static_cast<int>(i));
@@ -1669,12 +1728,12 @@ CreationAction CreationUI::on_hud_click(const char* idc) {
         if (cur < 0) return {};
         focus_stat_ = stat;
         if (k > cur) {
-            const int pool = pool_for(last_view_, stat);
-            if (pool == 0) return trait_step(stat, +1);  // refused, with the message
+            const int pool = pool_for(last_view_, stat), limit = max_of(last_view_, stat);
+            if (pool == 0 || cur >= limit) return trait_step(stat, +1);  // refused, with the message
             undo_.push_back({stat, cur});
-            return {CreationAction::Kind::Dot, stat, pool > 0 ? std::min(k, cur + pool) : k};
+            return {CreationAction::Kind::Dot, stat, std::min({k, limit, pool > 0 ? cur + pool : k})};
         }
-        const int target = std::max(base_of(stat), k == cur ? cur - 1 : k);
+        const int target = std::max(base_of(last_view_, stat), k == cur ? cur - 1 : k);
         if (target >= cur) return trait_step(stat, -1);
         undo_.push_back({stat, cur});
         return {CreationAction::Kind::Dot, stat, target == cur - 1 ? cur : target};

@@ -180,6 +180,9 @@ private:
     std::string place_name() const;
     void draw_journal_tab(UiCanvas& canvas, float alpha, float y_off);
     void draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off);
+    void draw_discipline_levels(UiCanvas& canvas, const MenuFrame& mf, const std::string& about, const LevelHelp& now,
+                                const LevelHelp& next, const char* now_caption, const char* next_caption, float alpha, float y_off);
+    void draw_feats_preview(UiCanvas& canvas, const MenuFrame& mf, float alpha, float y_off);
     void draw_modal(UiCanvas& canvas, float alpha);
 
     std::vector<int> visible_upgrade_disciplines() const;

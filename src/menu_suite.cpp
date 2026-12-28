@@ -856,7 +856,7 @@ void MenuSuite::run_primary_inventory_action() {
                 break;
             }
         }
-        const int research_val = feat_value(snap_, 9, catalog_.feat_rule(9));
+        const int research_val = feat_value(snap_, kResearchFeat, catalog_.feat_rule(kResearchFeat), &rules_);
         const std::string err = check_skill_book_requirements(
             ab_disp, row.meta->upgrade_grade, row.meta->knowledge_min, research_val, ab_rank);
         if (!err.empty()) {
@@ -2838,8 +2838,8 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
                         mul_alpha(sel ? 0xF5ECDCFFu : theme::kBone, alpha),
                         mf.font(21.0f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
             std::snprintf(id, sizeof(id), "ms.ch.ap%d", idx);
-            draw_pips(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
-                      snap_.attributes[idx], 5, alpha, Z + 5);
+            draw_pips_staged(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
+                      snap_.attributes[idx] + std::min(0, rules_.bonus(0, idx)), 0, 5, alpha, Z + 5, rules_.bonus(0, idx));
         }
     }
 
@@ -2884,8 +2884,8 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
                         mul_alpha(sel ? 0xF5ECDCFFu : theme::kBone, alpha),
                         mf.font(21.0f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
             std::snprintf(id, sizeof(id), "ms.ch.bp%d", idx);
-            draw_pips(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
-                      snap_.abilities[idx], 5, alpha, Z + 5);
+            draw_pips_staged(canvas, mf, id, gx + mf.dw(142.0f), ry - mf.dh(9.0f), 18.0f,
+                      snap_.abilities[idx] + std::min(0, rules_.bonus(1, idx)), 0, 5, alpha, Z + 5, rules_.bonus(1, idx));
         }
     }
 
@@ -2972,9 +2972,17 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
                     mul_alpha(cost_col, alpha), mf.font(16.0f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
 
         std::string help = catalog_.stat_help_text(cur_def->internal_name);
+        float help_size = 20.0f;
+        if (char_hover_kind_ == 2) { // and the level the character has
+            const LevelHelp level = catalog_.stat_level_help(cur_def->internal_name, cur_val + rules_.bonus(2, cur_idx));
+            if (!level.empty()) help += "\n" + level.title + ": " + level.text;
+            float tw = 0.0f, th = 0.0f;
+            while (help_size > 14.0f && canvas.measure_text(help.c_str(), mf.font(help_size), font_detail_.c_str(), 400, 0, tw, th, mf.dw(778.0f), 1.20f) &&
+                   th > mf.dh(114.0f)) help_size -= 0.5f;
+        }
         const ClipRect hclip{true, mf.x(588.0f), mf.y(784.0f) + y_off, mf.dw(778.0f), mf.dh(116.0f)};
         canvas.text("ms.ch.dth", help.c_str(), mf.x(588.0f), mf.y(786.0f) + y_off,
-                    mul_alpha(theme::kToastDetail, alpha), mf.font(20.0f),
+                    mul_alpha(theme::kToastDetail, alpha), mf.font(help_size),
                     font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(778.0f), 1.20f, false, hclip);
     }
 
@@ -3036,8 +3044,8 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
         canvas.text(id, kDisciplineDefs[i].display_name, mf.x(1474.0f), dy + mf.dh(disc_h * 0.34f),
                     mul_alpha(theme::kBone, alpha), mf.font(17.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
         std::snprintf(id, sizeof(id), "ms.ch.dp%d", i);
-        draw_pips(canvas, mf, id, mf.x(1474.0f), dy + mf.dh(disc_h * 0.62f), 15.0f,
-                  snap_.disciplines[i], 5, alpha, Z + 5);
+        draw_pips_staged(canvas, mf, id, mf.x(1474.0f), dy + mf.dh(disc_h * 0.62f), 15.0f,
+                  snap_.disciplines[i] + std::min(0, rules_.bonus(2, i)), 0, 5, alpha, Z + 5, rules_.bonus(2, i));
     }
 
     // Dynamic FEATS top coordinate so 4-5 Disciplines never collide with FEATS.
@@ -3050,6 +3058,9 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
 
     static const char* const feat_names[kNumFeats] = {"Unarmed", "Melee", "Ranged", "Defense", "Soak", "Lockpicking", "Sneaking",
                                                       "Hacking", "Inspection", "Research", "Persuasion", "Seduction", "Intimidate", "Haggle"};
+    const int hover_idx = char_hover_kind_ == 0 ? std::clamp(char_hover_idx_, 0, kNumAttributes - 1)
+                        : char_hover_kind_ == 1 ? std::clamp(char_hover_idx_, 0, kNumAbilities - 1)
+                        : char_hover_kind_ == 2 ? std::clamp(char_hover_idx_, 0, kNumDisciplines - 1) : -1;
     for (int i = 0; i < 14; ++i) {
         const int col = i / 7;
         const int row = i % 7;
@@ -3058,9 +3069,10 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
         const float fy = mf.y(feat_top_ref + 38.0f + static_cast<float>(row) * feat_row_step) + y_off;
         char id[32];
         std::snprintf(id, sizeof(id), "ms.ch.fn%d", i);
-        canvas.text(id, feat_names[i], name_x, fy, mul_alpha(kReadableMuted, alpha),
+        const bool affected = hover_idx >= 0 && feat_gain(catalog_.feat_rule(i), char_hover_kind_, hover_idx) > 0; // by the selected trait
+        canvas.text(id, feat_names[i], name_x, fy, mul_alpha(affected ? 0xF5D98EFFu : kReadableMuted, alpha),
                     mf.font(20.0f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
-        const int live_val = feat_value(snap_, i, catalog_.feat_rule(i));
+        const int live_val = feat_value(snap_, i, catalog_.feat_rule(i), &rules_);
         char vbuf[16];
         std::snprintf(vbuf, sizeof(vbuf), "%d", live_val);
         std::snprintf(id, sizeof(id), "ms.ch.fv%d", i);
@@ -3541,11 +3553,120 @@ void MenuSuite::draw_tween_menu(UiCanvas& canvas, float alpha, float y_off, floa
 // Tab 4: Native GiltUI Upgrades Screen (Staged XP Spending & Live Feats)
 // ---------------------------------------------------------------------------
 
+// The right column of the Upgrades page while a discipline is selected (ref y 346..820): the description, the level
+// the character has (or has staged), and the next one; or the level whose dot is pointed at in place of one of them. The largest text size at which all of it fits.
+void MenuSuite::draw_discipline_levels(UiCanvas& canvas, const MenuFrame& mf, const std::string& about, const LevelHelp& now,
+                                       const LevelHelp& next, const char* now_caption, const char* next_caption, float alpha, float y_off) {
+    const int Z = theme::kZMenuBase + 10;
+    constexpr float x = 1296.0f, w = 468.0f, top = 346.0f, room = 474.0f, kHead = 48.0f, kGap = 16.0f, kSpacing = 1.12f;
+    const std::string* texts[3] = {&about, &now.text, &next.text};
+    float size = 18.5f, h[3] = {};
+    for (;; size -= 0.5f) {
+        float total = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            h[i] = 0.0f;
+            if (texts[i]->empty()) continue;
+            float tw = 0.0f, th = 0.0f;
+            if (canvas.measure_text(texts[i]->c_str(), mf.font(size), font_detail_.c_str(), 400, 0, tw, th, mf.dw(w), kSpacing) && th > 0.0f)
+                h[i] = th * mf.h / mf.fit;
+            else // not measured yet: an estimate
+                h[i] = std::ceil(static_cast<float>(texts[i]->size()) * size * 0.45f / w) * size * 1.35f;
+            total += h[i] + (i > 0 ? kGap + kHead : 0.0f);
+        }
+        if (total <= room || size <= 13.0f) break;
+    }
+    const ClipRect clip{true, mf.x(x), mf.y(top - 2.0f) + y_off, mf.dw(w), mf.dh(room + 2.0f)};
+    canvas.text("ms.up.id", about.c_str(), mf.x(x), mf.y(top) + y_off, mul_alpha(theme::kToastDetail, alpha), mf.font(size),
+                font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(w), kSpacing, false, clip);
+    float y = top + h[0];
+    auto block = [&](int n, const LevelHelp& level, const char* caption, uint32_t color) {
+        if (level.empty()) return;
+        y += kGap;
+        char id[24];
+        std::snprintf(id, sizeof(id), "ms.up.lr%d", n);
+        canvas.line(id, mf.x(x), mf.y(y) + y_off, mf.x(x + w), mf.y(y) + y_off, mul_alpha(0xC9A35C34u, alpha), 1, Z + 3);
+        std::snprintf(id, sizeof(id), "ms.up.lc%d", n);
+        const std::string label = lang::tr(std::string(caption));
+        const int label_px = mf.font(13.0f);
+        canvas.text(id, caption, mf.x(x + w), mf.y(y + 24.0f) + y_off, mul_alpha(theme::kGiltCaption, alpha), label_px,
+                    font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+        float lw = 0.0f, lh = 0.0f;
+        const float label_w = canvas.measure_text(label.c_str(), label_px, font_text_.c_str(), 700, 0, lw, lh) && lw > 0.0f
+            ? lw * mf.w / mf.fit : 130.0f;
+        std::snprintf(id, sizeof(id), "ms.up.lh%d", n);
+        canvas.text(id, level.title.c_str(), mf.x(x), mf.y(y + 24.0f) + y_off, mul_alpha(color, alpha),
+                    fit_px(canvas, mf, level.title.c_str(), 17.0f, font_display_.c_str(), 700, w - label_w - 16.0f),
+                    font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+        y += kHead - 6.0f;
+        std::snprintf(id, sizeof(id), "ms.up.lt%d", n);
+        canvas.text(id, level.text.c_str(), mf.x(x), mf.y(y) + y_off, mul_alpha(theme::kToastDetail, alpha), mf.font(size),
+                    font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(w), kSpacing, false, clip);
+        y += h[n] + 6.0f;
+    };
+    block(1, now, now_caption, theme::kBone);
+    block(2, next, next_caption, theme::kGilt);
+}
+
+void MenuSuite::draw_feats_preview(UiCanvas& canvas, const MenuFrame& mf, float alpha, float y_off) {
+    const int Z = theme::kZMenuBase + 10;
+    // Live 14-Feat Preview (ref y 472..810)
+    canvas.line("ms.up.fhr", mf.x(1296.0f), mf.y(470.0f) + y_off, mf.x(1764.0f), mf.y(470.0f) + y_off,
+                mul_alpha(0xC9A35C34u, alpha), 1, Z + 3);
+    canvas.text("ms.up.fth", "FEATS PREVIEW", mf.x(1296.0f), mf.y(494.0f) + y_off,
+                mul_alpha(theme::kBone, alpha), mf.font(18.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+
+    static const char* const feat_names[kNumFeats] = {"Unarmed", "Melee", "Ranged", "Defense", "Soak", "Lockpicking", "Sneaking",
+                                                      "Hacking", "Inspection", "Research", "Persuasion", "Seduction", "Intimidate", "Haggle"};
+    // The feats the selected trait counts for stand out; pointing at its + shows what the point would add.
+    const int kind = upg_hover_kind_, idx = upg_hover_idx_;
+    const int points = stat_base_value(kind, idx) + stat_staged_value(kind, idx);
+    const int cost = rules_.cost(kind, idx, points);
+    const bool buying = kind < 2 && hovered_id_ == (kind == 0 ? "ms.up.pa" : "ms.up.pb") + std::to_string(idx) &&
+                        points < stat_max_value(kind, idx) && cost > 0 && remaining_xp() >= cost;
+    bool any_affected = false;
+    for (int i = 0; i < kNumFeats; ++i) any_affected = any_affected || feat_gain(catalog_.feat_rule(i), kind, idx) > 0;
+    struct FeatDiff { const char* name; int v0; int v1; bool affected; };
+    FeatDiff feats[kNumFeats];
+    for (int i = 0; i < kNumFeats; ++i) {
+        // What the game counts now, and what the staged points add by its own rules (feats.txt).
+        const FeatRule& rule = catalog_.feat_rule(i);
+        int gain = 0;
+        for (int t : rule.attributes) gain += staged_attr_[t];
+        for (int t : rule.abilities) gain += staged_abl_[t];
+        for (int t : rule.disciplines) gain += staged_disc_[t];
+        const int of_trait = feat_gain(rule, kind, idx);
+        if (buying) gain += of_trait;
+        const int now = feat_value(snap_, i, rule, &rules_);
+        feats[i] = {feat_names[i], now, std::max(now, std::min(now + gain, rule.max)), of_trait > 0};
+    }
+    for (int i = 0; i < 14; ++i) {
+        const int col = i / 7;
+        const int row = i % 7;
+        const float nx = mf.x(col == 0 ? 1296.0f : 1542.0f);
+        const float vx = mf.x(col == 0 ? 1516.0f : 1764.0f);
+        const float fy = mf.y(530.0f + static_cast<float>(row) * 38.0f) + y_off;
+        const bool boosted = (feats[i].v1 > feats[i].v0);
+        const float fa = alpha * (any_affected && !feats[i].affected && !boosted ? 0.55f : 1.0f);
+        char id[24];
+        std::snprintf(id, sizeof(id), "ms.up.fn%d", i);
+        canvas.text(id, feats[i].name, nx, fy, mul_alpha(feats[i].affected ? 0xF5D98EFFu : boosted ? theme::kBone : kReadableMuted, fa),
+                    mf.font(18.5f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
+        char vb[24];
+        if (boosted) std::snprintf(vb, sizeof(vb), "%d \xE2\x86\x92 %d", feats[i].v0, feats[i].v1);
+        else std::snprintf(vb, sizeof(vb), "%d", feats[i].v0);
+        std::snprintf(id, sizeof(id), "ms.up.fv%d", i);
+        canvas.text(id, vb, vx, fy, mul_alpha(boosted ? 0xF5D98EFFu : theme::kBone, fa),
+                    mf.font(17.5f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+    }
+}
+
 void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
     const MenuFrame mf(canvas.viewport());
     const int Z = theme::kZMenuBase + 10;
     const int spent_xp = staged_xp_spent();
     const int rem_xp = remaining_xp();
+
+    int pointed_level = 0; // the dot of the selected discipline that is under the cursor
 
     // Helper: draw one upgradeable stat row inside a 352px column (or Discipline cell).
     auto draw_stat_row = [&](int kind, int idx, const char* name, float col_x_ref, float row_cy_ref,
@@ -3591,7 +3712,17 @@ void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
 
         std::snprintf(id, sizeof(id), "%sp%d", row_pfx, idx);
         draw_pips_staged(canvas, mf, id, rx + mf.dw(146.0f), ry - mf.dh(8.5f), 17.0f,
-                         base, staged, 5, alpha * (max_v == 0 ? 0.38f : 1.0f), Z + 5);
+                         base, staged, 5, alpha * (max_v == 0 ? 0.38f : 1.0f), Z + 5, rules_.bonus(kind, idx));
+        if (kind == 2 && sel) {
+            const float dot = (cursor_x_ - rx - mf.dw(146.0f)) / mf.dw(17.0f);
+            const int level = static_cast<int>(std::floor(dot)) + 1;
+            if (level >= 1 && level <= 5 && std::fabs(cursor_y_ - ry) <= mf.dh(16.0f) &&
+                !catalog_.stat_level_help(kDisciplineDefs[idx].internal_name, level).empty()) {
+                pointed_level = level;
+                canvas.box("ms.up.lp", rx + mf.dw(146.0f + 17.0f * static_cast<float>(level - 1)), ry + mf.dh(10.0f), mf.dw(17.0f), mf.line_h(),
+                           mul_alpha(0xF5D98EFFu, alpha), 0, Z + 6);
+            }
+        }
 
         // Minus button (only drawn when staged > 0 to keep element budget lean and visual calm)
         if (can_sub) {
@@ -3812,7 +3943,7 @@ void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
     canvas.needle_rule("ms.up.rr1", rcx, mf.y(290.0f) + y_off, mf.dw(140.0f), mf.dw(210.0f),
                        alpha, theme::kGilt, Z + 4);
 
-    // Selected Trait Inspector (ref y 306..464)
+    // Selected Trait Inspector (ref y 306..464; a discipline takes the room of the feats too)
     const char* insp_name = "Strength";
     const char* insp_key  = "strength";
     if (upg_hover_kind_ == 0) {
@@ -3852,48 +3983,31 @@ void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
     if (help.empty() && upg_hover_kind_ == 3) {
         help = "Measures your remaining connection to mortal conscience. Higher Humanity helps resist the Beast and Frenzy.";
     }
-    const ClipRect iclip{true, mf.x(1296.0f), mf.y(344.0f) + y_off, mf.dw(468.0f), mf.dh(116.0f)};
-    canvas.text("ms.up.id", help.c_str(), mf.x(1296.0f), mf.y(346.0f) + y_off,
-                mul_alpha(theme::kToastDetail, alpha), mf.font(18.5f), font_detail_.c_str(),
-                400, 0, 0, 0, Z + 5, mf.dw(468.0f), 1.18f, false, iclip);
-
-    // Live 14-Feat Preview (ref y 472..810)
-    canvas.line("ms.up.fhr", mf.x(1296.0f), mf.y(470.0f) + y_off, mf.x(1764.0f), mf.y(470.0f) + y_off,
-                mul_alpha(0xC9A35C34u, alpha), 1, Z + 3);
-    canvas.text("ms.up.fth", "FEATS PREVIEW", mf.x(1296.0f), mf.y(494.0f) + y_off,
-                mul_alpha(theme::kBone, alpha), mf.font(18.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
-
-    static const char* const feat_names[kNumFeats] = {"Unarmed", "Melee", "Ranged", "Defense", "Soak", "Lockpicking", "Sneaking",
-                                                      "Hacking", "Inspection", "Research", "Persuasion", "Seduction", "Intimidate", "Haggle"};
-    struct FeatDiff { const char* name; int v0; int v1; };
-    FeatDiff feats[kNumFeats];
-    for (int i = 0; i < kNumFeats; ++i) {
-        // What the game counts now, and what the staged points add by its own rules (feats.txt).
-        const FeatRule& rule = catalog_.feat_rule(i);
-        int gain = 0;
-        for (int t : rule.attributes) gain += staged_attr_[t];
-        for (int t : rule.abilities) gain += staged_abl_[t];
-        for (int t : rule.disciplines) gain += staged_disc_[t];
-        const int now = feat_value(snap_, i, rule);
-        feats[i] = {feat_names[i], now, std::max(now, std::min(now + gain, rule.max))};
+    // A discipline: what its level does and what the next one will do, in place of the feats.
+    LevelHelp level_now, level_next;
+    const char* now_caption = istg > 0 ? "NEW RANK" : "CURRENT RANK";
+    const char* next_caption = "NEXT RANK";
+    if (upg_hover_kind_ == 2) {
+        const int shown = icur + rules_.bonus(2, upg_hover_idx_); // as many as the dots
+        level_now = catalog_.stat_level_help(insp_key, shown);
+        if (icur < imax) level_next = catalog_.stat_level_help(insp_key, shown + 1);
+        if (pointed_level > 0 && pointed_level < shown) {
+            level_now = catalog_.stat_level_help(insp_key, pointed_level);
+            if (pointed_level <= shown - istg) now_caption = "LEARNED"; // else a staged one
+        } else if (pointed_level > shown && (pointed_level > shown + 1 || level_next.empty())) {
+            level_next = catalog_.stat_level_help(insp_key, pointed_level);
+            next_caption = "NOT LEARNED";
+        }
     }
-    for (int i = 0; i < 14; ++i) {
-        const int col = i / 7;
-        const int row = i % 7;
-        const float nx = mf.x(col == 0 ? 1296.0f : 1542.0f);
-        const float vx = mf.x(col == 0 ? 1516.0f : 1764.0f);
-        const float fy = mf.y(530.0f + static_cast<float>(row) * 38.0f) + y_off;
-        const bool boosted = (feats[i].v1 > feats[i].v0);
-        char id[24];
-        std::snprintf(id, sizeof(id), "ms.up.fn%d", i);
-        canvas.text(id, feats[i].name, nx, fy, mul_alpha(boosted ? theme::kBone : kReadableMuted, alpha),
-                    mf.font(18.5f), font_detail_.c_str(), 400, 0, 0, 1, Z + 5);
-        char vb[24];
-        if (boosted) std::snprintf(vb, sizeof(vb), "%d \xE2\x86\x92 %d", feats[i].v0, feats[i].v1);
-        else std::snprintf(vb, sizeof(vb), "%d", feats[i].v0);
-        std::snprintf(id, sizeof(id), "ms.up.fv%d", i);
-        canvas.text(id, vb, vx, fy, mul_alpha(boosted ? 0xF5D98EFFu : theme::kBone, alpha),
-                    mf.font(17.5f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+    const bool show_levels = !level_now.empty() || !level_next.empty();
+    if (show_levels) {
+        draw_discipline_levels(canvas, mf, help, level_now, level_next, now_caption, next_caption, alpha, y_off);
+    } else {
+        const ClipRect iclip{true, mf.x(1296.0f), mf.y(344.0f) + y_off, mf.dw(468.0f), mf.dh(116.0f)};
+        canvas.text("ms.up.id", help.c_str(), mf.x(1296.0f), mf.y(346.0f) + y_off,
+                    mul_alpha(theme::kToastDetail, alpha), mf.font(18.5f), font_detail_.c_str(),
+                    400, 0, 0, 0, Z + 5, mf.dw(468.0f), 1.18f, false, iclip);
+        draw_feats_preview(canvas, mf, alpha, y_off);
     }
 
     // Apply & Reset Action Buttons (ref y 834..890)
