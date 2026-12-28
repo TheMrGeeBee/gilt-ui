@@ -65,10 +65,13 @@ public:
     static constexpr int kSkip = 100;
     int on_hud_click(const char* id) const;
     void on_hud_hover(const char* id);
+    // Keyboard / controller input while conversation is active: returns reply index (0-3), kSkip, or -1.
+    int on_key(const char* key);
     void reset();
 
     // For tests and previews.
     int hovered() const { return hovered_; }
+    int focused() const { return focused_; }
     const std::string& echo() const { return echo_; }
 
 private:
@@ -106,6 +109,7 @@ private:
     int picked_ = -1;             // the picked reply while its row shows
     bool pick_pending_ = false;   // picked; the NPC's answer has not come yet
     int hovered_ = -1;
+    int focused_ = 0;             // keyboard / controller focused reply index
     bool malkavian_ = false;
 };
 

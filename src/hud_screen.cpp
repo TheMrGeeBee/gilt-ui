@@ -1,5 +1,6 @@
 #include "hud_screen.h"
 #include "lang.h"
+#include "menu_data.h"
 #include "ui_kit.h"
 #include "weapon_icon_bounds.h"
 #include "weapon_icons.h"
@@ -87,6 +88,20 @@ void slot_flips(const LayoutConfig* cfg, LayoutSlot slot, bool& flip_x, bool& fl
     }
 }
 
+std::string discipline_display_upper(const MenuCatalog* cat, const char* disc_id) {
+    if (!disc_id || !disc_id[0]) return {};
+    const char* canon = canonical_discipline(disc_id);
+    if (cat) {
+        std::string nm = cat->discipline_display_name(canon);
+        if (!nm.empty()) return lang::upper(nm);
+    }
+    if (std::strcmp(canon, "blood_healing") == 0) return "BLOODHEAL";
+    if (std::strcmp(canon, "blood_buff") == 0) return "BLOODBUFF";
+    char buf[64] = {};
+    format_upper_name(canon, buf, sizeof(buf));
+    return buf;
+}
+
 } // namespace
 
 void HudScreen::glide_shadow(ShadowBox& shown, const ShadowBox& target) const {
@@ -120,7 +135,9 @@ void HudScreen::reset() {
     last_clip_ = -1;
     last_weapon_class_.clear();
     last_active_disc_.clear();
+    last_active_disc_level_ = 0;
     last_selected_disc_.clear();
+    last_selected_disc_level_ = 0;
     calm_timer_ = 0.0f;
     hp_change_timer_ = 0.0f;
     blood_change_timer_ = 0.0f;
@@ -152,6 +169,10 @@ void HudScreen::reset() {
     wlist_ = WeaponListView{};
     wlist_alpha_ = 0.0f;
     wlist_hl_pos_ = -1.0f;
+    dlist_in_ = DisciplineListView{};
+    dlist_ = DisciplineListView{};
+    dlist_alpha_ = 0.0f;
+    dlist_hl_pos_ = -1.0f;
     subs_ = SubtitleView{};
     sub_tracks_.clear();
     sub_cache_.clear();
@@ -163,8 +184,15 @@ void HudScreen::reset() {
     stealth_kill_in_ = false;
     npc_target_in_ = false;
     aiming_in_ = false;
+    scoped_zoom_in_ = false;
+    ironsights_ads_in_ = false;
     note_open_in_ = false;
     crosshair_alpha_ = 1.0f;
+    tp_xh_alpha_ = 0.0f;
+    scope_alpha_ = 0.0f;
+    tp_crosshair_in_ = false;
+    tp_crosshair_x_ = 0.5f;
+    tp_crosshair_y_ = 0.5f;
     interact_ring_alpha_ = 0.0f;
     execute_alpha_ = 0.0f;
     pickup_in_ = PickupPromptView{};
@@ -195,6 +223,7 @@ void HudScreen::reset() {
     vitals_shadow_ = ShadowBox{};
     combat_shadow_ = ShadowBox{};
     wlist_shadow_ = ShadowBox{};
+    dlist_shadow_ = ShadowBox{};
 }
 
 void HudScreen::set_fonts(const char* display_face, const char* detail_face) {
@@ -336,7 +365,9 @@ void HudScreen::update_and_draw(UiCanvas& canvas, const HudSnapshot& live_snap, 
         last_clip_ = snap.ammo_clip;
         last_weapon_class_ = snap.weapon_class;
         last_active_disc_ = snap.active_disc;
+        last_active_disc_level_ = snap.active_disc_level;
         last_selected_disc_ = snap.selected_disc;
+        last_selected_disc_level_ = snap.selected_disc_level;
         bool has_ammo_now = (snap.weapon_class[0] != '\0') && !snap.is_melee && (snap.ammo_clip >= 0 || snap.ammo_reserve >= 0);
         ammo_alpha_ = has_ammo_now ? 1.0f : 0.0f;
         if (has_ammo_now) {
@@ -379,17 +410,19 @@ void HudScreen::update_and_draw(UiCanvas& canvas, const HudSnapshot& live_snap, 
             weapon_name_timer_ = (snap.weapon_name[0] != '\0') ? 2.85f : 0.0f; // 0.15s in + 2.2s hold + 0.5s out
             any_event = true;
         }
-        if (last_active_disc_ != snap.active_disc) {
+        if (last_active_disc_ != snap.active_disc || last_active_disc_level_ != snap.active_disc_level) {
             if (!last_active_disc_.empty() && snap.active_disc[0] == '\0') {
                 ending_disc_ = last_active_disc_;
                 disc_end_timer_ = 0.35f;
             }
             last_active_disc_ = snap.active_disc;
+            last_active_disc_level_ = snap.active_disc_level;
             if (snap.active_disc_level > 0) ending_disc_level_ = snap.active_disc_level;
             any_event = true;
         }
-        if (last_selected_disc_ != snap.selected_disc) {
+        if (last_selected_disc_ != snap.selected_disc || last_selected_disc_level_ != snap.selected_disc_level) {
             last_selected_disc_ = snap.selected_disc;
+            last_selected_disc_level_ = snap.selected_disc_level;
             any_event = true;
         }
 
@@ -548,10 +581,24 @@ void HudScreen::update_and_draw(UiCanvas& canvas, const HudSnapshot& live_snap, 
                            (dyn_cfg_.xh_stealth && crouched);
     // In third person the middle of the screen is not where the player aims (above their head, mostly), and the game
     // has no crosshair there either. Sneaking, the dot is the pupil of the eye and stays with it.
+    // When holding an aiming weapon in third person (tp_crosshair_in_), GiltUI draws a dedicated aim reticle at the
+    // engine's exact projected target point (tp_crosshair_x_, tp_crosshair_y_) instead of the screen center.
     const bool dot_here = xh_on_ && (!third_person_in_ || xh_third_person_ || game_crosshair_in_);
     const bool show_xh = xh_allowed && (!xh_hide_dyn || xh_except) && (dot_here || crouched);
     crosshair_alpha_ = exp_lerp(crosshair_alpha_, show_xh ? 1.0f : 0.0f, show_xh ? 16.0f : (xh_allowed ? 7.0f : 28.0f), dt);
     if (crosshair_alpha_ < 0.005f) crosshair_alpha_ = 0.0f;
+
+    // The game marks that point for fists and blades too, but in the world, where the character's own head covers it.
+    const bool gun_in_hand = snap.weapon_class[0] != '\0' && !snap.is_melee;
+    const bool show_tp_xh = xh_allowed && xh_on_ && third_person_in_ && tp_crosshair_in_ && !game_crosshair_in_ && gun_in_hand;
+    tp_xh_alpha_ = exp_lerp(tp_xh_alpha_, show_tp_xh ? 1.0f : 0.0f, show_tp_xh ? 20.0f : 24.0f, dt);
+    if (tp_xh_alpha_ < 0.005f) tp_xh_alpha_ = 0.0f;
+
+    // Vanilla sniper/rifle scope zoom reticle (drawn whenever zoomed via game scope and NOT under vtmb-ironsights ADS,
+    // because BLSE_HUD_PART_TARGET hides the game's own CTargeted scope crosshair).
+    const bool show_scope = scoped_zoom_in_ && !ironsights_ads_in_ && gun_in_hand && !note_open_in_ && !paused_by_menu && !suppressed_by_game;
+    scope_alpha_ = exp_lerp(scope_alpha_, show_scope ? 1.0f : 0.0f, show_scope ? 24.0f : 28.0f, dt);
+    if (scope_alpha_ < 0.005f) scope_alpha_ = 0.0f;
 
     // Smoothly track interactable crosshair ring (doors, chests, pickups, props; never talkable NPCs).
     const bool show_ring = interactable_in_ && show_xh && (dot_here || stealth_kill_in_);
@@ -707,6 +754,20 @@ void HudScreen::update_and_draw(UiCanvas& canvas, const HudSnapshot& live_snap, 
         wlist_hl_pos_ = exp_lerp(wlist_hl_pos_, static_cast<float>(wlist_.highlighted), 22.0f, dt);
     }
     draw_weapon_list(canvas);
+
+    // Available Disciplines list (slot1 / category 0): fades in/out and glides highlight like the weapon list.
+    const bool dlist_open = dlist_in_.open && dlist_in_.count > 0;
+    if (dlist_open) {
+        if (!dlist_.open) dlist_hl_pos_ = static_cast<float>(dlist_in_.highlighted);
+        dlist_ = dlist_in_;
+    }
+    dlist_alpha_ = exp_lerp(dlist_alpha_, dlist_open ? 1.0f : 0.0f, dlist_open ? 18.0f : 10.0f, dt);
+    if (!dlist_open && dlist_alpha_ <= 0.0f) dlist_.open = 0;
+    if (dlist_.highlighted >= 0) {
+        if (dlist_hl_pos_ < 0.0f) dlist_hl_pos_ = static_cast<float>(dlist_.highlighted);
+        dlist_hl_pos_ = exp_lerp(dlist_hl_pos_, static_cast<float>(dlist_.highlighted), 22.0f, dt);
+    }
+    draw_discipline_list(canvas, snap);
 }
 
 void HudScreen::draw_weapon_list(UiCanvas& canvas) {
@@ -814,23 +875,257 @@ void HudScreen::draw_weapon_list(UiCanvas& canvas) {
                        vp.ry(72.0f), 0.46f, a, theme::kZFeather);
 }
 
+void HudScreen::draw_discipline_list(UiCanvas& canvas, const HudSnapshot& snap) {
+    if (dlist_alpha_ <= 0.01f || dlist_.count <= 0) return;
+    LayoutTransformScope lsc(canvas, LayoutSlot::WeaponList, layout_);
+    const UiViewport& vp = canvas.viewport();
+    bool fx = false, fy = false;
+    slot_flips(layout_, LayoutSlot::WeaponList, fx, fy);
+    const float a = dlist_alpha_;
+    const int n = std::min(dlist_.count, static_cast<int>(BLSE_DISCIPLINE_LIST_MAX));
+
+    const float right = vp.from_right(56.0f);
+    const float row_w_ref = 356.0f;
+    const float left  = right - vp.rx(row_w_ref);
+    const float row_h_ref = (n > 8) ? 42.0f : 50.0f;
+    const float row_h = vp.ry(row_h_ref);
+    const float bottom = vp.from_bottom(168.0f);
+    const float top = std::max(vp.ry(56.0f), bottom - row_h * static_cast<float>(n));
+    const float slide = (1.0f - a) * vp.rx(18.0f) * (fx ? -1.0f : 1.0f);
+
+    ShadowBox content;
+    content.add(left + slide, top + vp.ry(4.0f), right + slide, top + row_h * static_cast<float>(n));
+
+    const std::string caption = lang::upper(lang::tr("Disciplines"));
+    {
+        const float cap_x = fx ? (left + slide) : (right + slide);
+        const int cap_align = fx ? 0 : 2;
+        const float cap_y = fy ? (bottom + vp.ry(22.0f)) : (top - vp.ry(22.0f));
+        const float ln_y  = fy ? (bottom + vp.ry(8.0f))  : (top - vp.ry(8.0f));
+        const float ln_x0 = fx ? (left + slide) : (right - vp.rx(150.0f) + slide);
+        const float ln_x1 = fx ? (left + vp.rx(150.0f) + slide) : (right + slide);
+        canvas.text("hud.dl.cap", caption.c_str(), cap_x, cap_y,
+                    mul_alpha(theme::kGiltCaption, a), vp.font_px(13.0f), font_display_.c_str(), 700, 0, cap_align, 1,
+                    theme::kZToast + 4);
+        canvas.line("hud.dl.cl", ln_x0, ln_y, ln_x1, ln_y,
+                    mul_alpha(with_alpha(theme::kGilt, 0x70), a), 1, theme::kZToast + 4);
+        content.add(ln_x0, cap_y - vp.ry(8.0f), ln_x1, cap_y + vp.ry(8.0f));
+    }
+
+    if (dlist_hl_pos_ >= 0.0f) {
+        const float clamped_hl = clampf(dlist_hl_pos_, 0.0f, static_cast<float>(n - 1));
+        const float hl_slot = fy ? (static_cast<float>(n - 1) - clamped_hl) : clamped_hl;
+        const float hy = top + row_h * hl_slot;
+        const uint32_t c_left  = fx ? mul_alpha(0xC9A35C30u, a) : mul_alpha(0xC9A35C00u, a);
+        const uint32_t c_right = fx ? mul_alpha(0xC9A35C00u, a) : mul_alpha(0xC9A35C30u, a);
+        canvas.box("hud.dl.hl", left + slide, hy + vp.ry(3.0f), vp.rx(row_w_ref + 8.0f), row_h - vp.ry(6.0f),
+                   c_left, 0, theme::kZToast, vp.ry(6.0f), c_right, BLSE_GRADIENT_HORIZONTAL);
+        const float d_x = fx ? (left + vp.rx(row_w_ref + 14.0f) + slide) : (left - vp.rx(6.0f) + slide);
+        canvas.diamond("hud.dl.hd", d_x, hy + row_h * 0.5f, vp.ry(3.2f),
+                       mul_alpha(theme::kGilt, a), 0, theme::kZToast + 3);
+    }
+
+    const char* active_canon = (snap.active_disc[0] != '\0' && snap.active_disc_level > 0)
+        ? canonical_discipline(snap.active_disc) : nullptr;
+
+    char id[32];
+    for (int i = 0; i < n; ++i) {
+        const auto& e = dlist_.entries[i];
+        const char* canon = canonical_discipline(e.name);
+        const bool hl = (i == dlist_.highlighted);
+        const bool usable = (e.usable != 0 && e.level > 0);
+        const bool is_active = (active_canon && std::strcmp(active_canon, canon) == 0);
+        const int row_idx = fy ? (n - 1 - i) : i;
+        const float y = top + row_h * static_cast<float>(row_idx);
+        const float cy = y + row_h * 0.5f;
+        const float row_a = a * (usable ? (hl ? 1.0f : 0.58f) : (hl ? 0.45f : 0.28f));
+
+        const DisciplineIconMeta* dmeta = find_discipline_meta(canon);
+        const float icon_r = vp.ry((hl ? 16.0f : 14.0f) * (row_h_ref / 50.0f));
+        const float icon_cx = fx ? (left + vp.rx(22.0f) + slide) : (right - vp.rx(22.0f) + slide);
+
+        // Subtle medallion backing & active glow ring
+        std::snprintf(id, sizeof(id), "hud.dl.ib%d", i);
+        const uint32_t ring_col = is_active ? theme::kAlarm : (hl ? theme::kGilt : with_alpha(theme::kGilt, 0x70));
+        canvas.circle(id, icon_cx, cy, icon_r,
+                      mul_alpha(0x0B0709C8u, row_a), mul_alpha(ring_col, row_a), theme::kZToast + 1);
+        if (dmeta && dmeta->sprite_path && dmeta->sprite_path[0]) {
+            const float isz_x = vp.rx((hl ? 24.0f : 20.0f) * (row_h_ref / 50.0f));
+            const float isz_y = vp.ry((hl ? 24.0f : 20.0f) * (row_h_ref / 50.0f));
+            std::snprintf(id, sizeof(id), "hud.dl.ic%d", i);
+            const uint32_t tint = usable ? dmeta->tint_rgba : 0x7A746EFFu;
+            canvas.sprite(id, dmeta->sprite_path, icon_cx - isz_x * 0.5f, cy - isz_y * 0.5f, isz_x, isz_y,
+                          mul_alpha(tint, row_a), theme::kZToast + 2);
+        }
+
+        // The name, and under it how many levels the character has. (Which power of it is chosen shows at the medallion:
+        // the list always starts a Discipline at its first power.)
+        const float text_x = fx ? (left + vp.rx(48.0f) + slide) : (right - vp.rx(48.0f) + slide);
+        const std::string disp = discipline_display_upper(catalog_, canon);
+        const int name_px = vp.font_px(hl ? 15.5f : 14.0f);
+        std::snprintf(id, sizeof(id), "hud.dl.n%d", i);
+        canvas.text(id, disp.c_str(), text_x, cy - (e.level > 0 ? vp.ry(5.0f) : 0.0f),
+                    mul_alpha(hl ? theme::kBone : theme::kBoneDim, row_a),
+                    name_px, font_display_.c_str(), hl ? 700 : 400, 0, fx ? 0 : 2, 1, theme::kZToast + 4);
+        const int lvl = std::clamp(e.level, 0, 5);
+        const float pip_step = vp.rx(8.0f);
+        for (int p = 0; p < lvl; ++p) {
+            const float px = fx ? (text_x + vp.rx(3.0f) + pip_step * static_cast<float>(p))
+                                : (text_x - vp.rx(3.0f) - pip_step * static_cast<float>(lvl - 1 - p));
+            std::snprintf(id, sizeof(id), "hud.dl.l%d_%d", i, p);
+            canvas.diamond(id, px, cy + vp.ry(9.0f), vp.ry(2.3f),
+                           mul_alpha(is_active ? theme::kAlarm : theme::kGilt, row_a), 0, theme::kZToast + 4);
+        }
+
+        float tw = 0.0f, th = 0.0f;
+        if (!canvas.measure_text(disp.c_str(), name_px, font_display_.c_str(), 700, 0, tw, th))
+            tw = vp.rx(9.0f * static_cast<float>(disp.size()));
+        if (fx) content.add(left + slide, y + vp.ry(4.0f), text_x + tw + vp.rx(24.0f), y + row_h - vp.ry(4.0f));
+        else    content.add(text_x - tw - vp.rx(24.0f), y + vp.ry(4.0f), right + slide, y + row_h - vp.ry(4.0f));
+    }
+
+    glide_shadow(dlist_shadow_, content);
+    canvas.soft_shadow("hud.dl.f", dlist_shadow_.x0, dlist_shadow_.y0,
+                       dlist_shadow_.x1 - dlist_shadow_.x0, dlist_shadow_.y1 - dlist_shadow_.y0,
+                       vp.ry(72.0f), 0.46f, a, theme::kZFeather);
+}
+
+namespace {
+
+// The filling of the plain styles: the colour itself, and its shadow.
+void color_plain(VialBarSpec& b, uint32_t rgb) {
+    b.plain_hi = (rgb << 8) | 0xFFu;
+    b.plain_lo = lerp_color(0x000000FFu, b.plain_hi, 0.42f);
+}
+
+// The player's own colour (RRGGBB) in the lights and shadows of the vials' standard look. The glass wants a lit rim and
+// a dark body: a deep colour gets the first from a brighter one of its kind, a bright one lightens the body.
+void recolor(VialBarSpec& b, uint32_t rgb) {
+    const float r = static_cast<float>((rgb >> 16) & 255u), g = static_cast<float>((rgb >> 8) & 255u), bl = static_cast<float>(rgb & 255u);
+    const float top = std::max(1.0f, std::max(r, std::max(g, bl))), up = std::min(1.5f, 255.0f / top);
+    const uint32_t c = (static_cast<uint32_t>(r * up) << 24) | (static_cast<uint32_t>(g * up) << 16) | (static_cast<uint32_t>(bl * up) << 8) | 0xFFu;
+    const auto dark = [&](float t) { return lerp_color(0x000000FFu, c, t); };
+    const auto pale = [&](float t) { return lerp_color(c, 0xFFFFFFFFu, t); };
+    b.body_color = dark(0.30f + 0.20f * clampf((top / 255.0f - 0.66f) / 0.34f, 0.0f, 1.0f));
+    b.rim_color = with_alpha(pale(0.04f), 0xE2);
+    b.shimmer_tint = with_alpha(pale(0.42f), 0x58);
+    b.meniscus_color = with_alpha(pale(0.50f), 0x98);
+    b.bubble_color = with_alpha(pale(0.58f), 0x70);
+    b.trail_color = with_alpha(dark(0.52f), 0x74);
+}
+bool own_color(BarKind kind) { return bar_look().color[static_cast<int>(kind)] != kBarColors[static_cast<int>(kind)]; }
+
+// How each bar looks, in every style; where it is, its size and its level come from the caller.
+void dress_health(VialBarSpec& b, float low_hp_t) {
+    b.wave_px = 1.1f;
+    b.wave_speed = 0.8f;
+    b.bubbles = 2;
+    b.bubble_color = lerp_color(theme::kHealthBubble, 0xD0605860u, low_hp_t);
+    b.body_color = lerp_color(theme::kHealthBody, theme::kHealthLowBody, low_hp_t);
+    b.rim_color = lerp_color(theme::kHealthRim, theme::kHealthLowRim, low_hp_t);
+    b.shimmer_tint = lerp_color(theme::kHealthShimmer, 0xE0605048u, low_hp_t);
+    b.meniscus_color = lerp_color(theme::kHealthMeniscus, 0xD8504890u, low_hp_t);
+    b.trail_color = theme::kHealthTrail;
+    b.cap_color = theme::kGilt;
+    color_plain(b, bar_look().color[static_cast<int>(BarKind::Health)]);
+    const float red = clampf(low_hp_t * 6.0f, 0.0f, 1.0f); // soon red: blue and red mixed are a purple bar
+    if (own_color(BarKind::Health)) {
+        const VialBarSpec low = b; // the standard look at this level: with little health left it is the red warning
+        recolor(b, bar_look().color[static_cast<int>(BarKind::Health)]);
+        b.body_color = lerp_color(b.body_color, theme::kHealthLowBody, red);
+        b.rim_color = lerp_color(b.rim_color, theme::kHealthLowRim, red);
+        b.shimmer_tint = lerp_color(b.shimmer_tint, low.shimmer_tint, red);
+        b.meniscus_color = lerp_color(b.meniscus_color, low.meniscus_color, red);
+        b.bubble_color = lerp_color(b.bubble_color, low.bubble_color, red);
+    }
+    b.plain_lo = lerp_color(b.plain_lo, theme::kLowPlainLo, red);
+    b.plain_hi = lerp_color(b.plain_hi, theme::kLowPlainHi, red);
+}
+
+void dress_blood(VialBarSpec& b) {
+    b.wave_px = 1.4f;
+    b.wave_speed = 0.6f;
+    b.bubbles = 3;
+    b.bubble_color = 0xA8303A70u;
+    b.body_color = theme::kBloodBody;
+    b.rim_color = theme::kBloodRim;
+    b.shimmer_tint = 0xB8202C40u;
+    b.meniscus_color = 0xB82A3498u;
+    b.trail_color = theme::kTrailBlood;
+    b.cap_color = theme::kGilt;
+    color_plain(b, bar_look().color[static_cast<int>(BarKind::Blood)]);
+    if (own_color(BarKind::Blood)) recolor(b, bar_look().color[static_cast<int>(BarKind::Blood)]);
+}
+
+void dress_feeding(VialBarSpec& b) {
+    b.wave_px = 1.4f;
+    b.wave_speed = 0.7f;
+    b.bubbles = 4;
+    b.bubble_color = 0xA8303A70u;
+    b.body_color = theme::kBloodBody;
+    b.rim_color = theme::kBloodRim;
+    b.shimmer_tint = 0xB8202C40u;
+    b.meniscus_color = 0xB82A3498u;
+    b.trail_color = theme::kTrailBlood;
+    b.cap_color = theme::kGilt;
+    color_plain(b, bar_look().color[static_cast<int>(BarKind::Feeding)]);
+    if (own_color(BarKind::Feeding)) recolor(b, bar_look().color[static_cast<int>(BarKind::Feeding)]);
+}
+
+void dress_progress(VialBarSpec& b, int result) {
+    b.wave_px = 1.1f;
+    b.wave_speed = 0.85f;
+    b.bubbles = (result == 2) ? 0 : 3;
+    if (result == 2) {
+        b.body_color = 0x641018FFu;
+        b.rim_color = 0xB41824FFu;
+        b.shimmer_tint = 0xA8162248u;
+        b.meniscus_color = 0xBE202C98u;
+        b.bubble_color = 0xB4182460u;
+    } else if (result == 1) {
+        b.body_color = 0xB88C34FFu;
+        b.rim_color = 0xF8DE8CFFu;
+        b.shimmer_tint = 0xFFE69858u;
+        b.meniscus_color = 0xFFF0B4A8u;
+        b.bubble_color = 0xFFE8A070u;
+    } else {
+        b.body_color = 0x8F6828FFu;
+        b.rim_color = 0xE6C26EFFu;
+        b.shimmer_tint = 0xE8C46E44u;
+        b.meniscus_color = 0xF0D28498u;
+        b.bubble_color = 0xE6C26E66u;
+    }
+    b.trail_color = b.body_color;
+    b.cap_color = theme::kGilt;
+    if (result == 2) { // a failure is red, whatever the colour
+        b.plain_lo = theme::kLowPlainLo;
+        b.plain_hi = theme::kLowPlainHi;
+        return;
+    }
+    uint32_t rgb = bar_look().color[static_cast<int>(BarKind::Progress)];
+    if (result == 1) rgb = lerp_color((rgb << 8) | 0xFFu, 0xFFFFFFFFu, 0.38f) >> 8; // done: brighter
+    color_plain(b, rgb);
+    if (own_color(BarKind::Progress)) {
+        recolor(b, rgb);
+        b.trail_color = b.body_color;
+    }
+}
+
+} // namespace
+
 void HudScreen::draw_vitals(UiCanvas& canvas, const HudSnapshot& snap) {
     LayoutTransformScope lsc(canvas, LayoutSlot::Vitals, layout_);
     const UiViewport& vp = canvas.viewport();
     bool fx = false, fy = false;
     slot_flips(layout_, LayoutSlot::Vitals, fx, fy);
 
-    // Two glass tubes in pre-lit brass housings: 25px tall at the collars, the glass 16px;
-    // the blood tube is ~70% of the health tube's length.
+    // The style and size are the player's (bars.h); as glass vials: 25px tall at the collars, the glass 16px,
+    // the blood tube ~70% of the health tube's length.
     // When flip_y is enabled, Blood sits on top and Health sits below.
-    // When flip_x is enabled, both vials mirror right-to-left and right-align flush against the right end.
-    const float y_top = vp.from_bottom(94.0f); // 986 at 1080p
-    const float y_bot = vp.from_bottom(58.0f); // 1022 at 1080p
-    const float yh = fy ? y_bot : y_top;
-    const float yb = fy ? y_top : y_bot;
-    constexpr float kVialX = 46.0f;
-    const float hp_x_ref = kVialX;
-    const float bp_x_ref = fx ? (kVialX + (kHealthHousing.length - kBloodHousing.length)) : kVialX;
+    // When flip_x is enabled, both bars mirror right-to-left and right-align flush against the right end.
+    const BarLook& look = bar_look();
+    const LayoutTransform moved = layout_ ? layout_->get(LayoutSlot::Vitals) : LayoutTransform{};
+    const VitalsPlace place = vitals_place(look, fx, fy, moved.dx, moved.dy);
 
     const float dyn_a = dynamic_bars_alpha_;
     const float hp_a = hp_cluster_alpha_ * dyn_a;
@@ -841,8 +1136,11 @@ void HudScreen::draw_vitals(UiCanvas& canvas, const HudSnapshot& snap) {
     const float hp_pulse = (low_hp_t > 0.0f) ? (0.5f + 0.5f * std::sin(clock_ * 5.2f)) * low_hp_t : 0.0f;
 
     VialBarSpec hp_vial;
-    hp_vial.x              = vp.rx(hp_x_ref);
-    hp_vial.cy             = yh;
+    hp_vial.x              = vp.rx(place.health_x);
+    hp_vial.cy             = vp.from_bottom(place.health_cy);
+    hp_vial.w              = vp.rx(place.health.length);
+    hp_vial.h              = vp.ry(place.health.height);
+    hp_vial.style          = look.style;
     hp_vial.housing        = &kHealthHousing;
     hp_vial.value          = hp_smooth_;
     hp_vial.trail          = hp_trail_;
@@ -852,16 +1150,7 @@ void HudScreen::draw_vitals(UiCanvas& canvas, const HudSnapshot& snap) {
     hp_vial.slosh          = hp_slosh_;
     hp_vial.flip_x         = fx;
     hp_vial.flip_y         = fy;
-    hp_vial.wave_px        = 1.1f;
-    hp_vial.wave_speed     = 0.8f;
-    hp_vial.bubbles        = 2;
-    hp_vial.bubble_color   = lerp_color(theme::kHealthBubble, 0xD0605860u, low_hp_t);
-    hp_vial.body_color     = lerp_color(theme::kHealthBody, theme::kHealthLowBody, low_hp_t);
-    hp_vial.rim_color      = lerp_color(theme::kHealthRim, theme::kHealthLowRim, low_hp_t);
-    hp_vial.shimmer_tint   = lerp_color(theme::kHealthShimmer, 0xE0605048u, low_hp_t);
-    hp_vial.meniscus_color = lerp_color(theme::kHealthMeniscus, 0xD8504890u, low_hp_t);
-    hp_vial.trail_color    = theme::kHealthTrail;
-    hp_vial.cap_color      = theme::kGilt;
+    dress_health(hp_vial, low_hp_t);
     hp_vial.z_base         = theme::kZHudBase;
     canvas.vial_bar("hud.hp", hp_vial);
 
@@ -870,8 +1159,11 @@ void HudScreen::draw_vitals(UiCanvas& canvas, const HudSnapshot& snap) {
     const float bp_pulse = (low_bp_t > 0.0f) ? (0.5f + 0.5f * std::sin(clock_ * 6.0f)) * low_bp_t : 0.0f;
 
     VialBarSpec bp_vial;
-    bp_vial.x              = vp.rx(bp_x_ref);
-    bp_vial.cy             = yb;
+    bp_vial.x              = vp.rx(place.blood_x);
+    bp_vial.cy             = vp.from_bottom(place.blood_cy);
+    bp_vial.w              = vp.rx(place.blood.length);
+    bp_vial.h              = vp.ry(place.blood.height);
+    bp_vial.style          = look.style;
     bp_vial.housing        = &kBloodHousing;
     bp_vial.value          = blood_smooth_;
     bp_vial.trail          = blood_trail_;
@@ -881,26 +1173,16 @@ void HudScreen::draw_vitals(UiCanvas& canvas, const HudSnapshot& snap) {
     bp_vial.slosh          = blood_slosh_;
     bp_vial.flip_x         = fx;
     bp_vial.flip_y         = fy;
-    bp_vial.wave_px        = 1.4f;
-    bp_vial.wave_speed     = 0.6f;
-    bp_vial.bubbles        = 3;
-    bp_vial.bubble_color   = 0xA8303A70u;
-    bp_vial.body_color     = theme::kBloodBody;
-    bp_vial.rim_color      = theme::kBloodRim;
-    bp_vial.shimmer_tint   = 0xB8202C40u;
-    bp_vial.meniscus_color = 0xB82A3498u;
-    bp_vial.trail_color    = theme::kTrailBlood;
-    bp_vial.cap_color      = theme::kGilt;
+    dress_blood(bp_vial);
     bp_vial.z_base         = theme::kZHudBase;
     canvas.vial_bar("hud.bp", bp_vial);
 
-    // --- Shared Status Rosary (above glass vials, or below when flip_y) ---
-    const float rosary_y = fy ? vp.from_bottom(30.0f) : vp.from_bottom(122.0f);
-    const float cur_x = fx ? vp.rx(kVialX + kHealthHousing.length - 10.0f) : vp.rx(kVialX + 10.0f);
+    // --- Shared Status Rosary (above the bars, or below when flip_y) ---
+    const float rosary_y = vp.from_bottom(fy ? place.bottom - 15.5f : place.top + 15.5f);
+    const float cur_x = fx ? vp.rx(place.right - 10.0f) : vp.rx(place.left + 10.0f);
 
     ShadowBox content;
-    content.add(vp.rx(kVialX - 2.0f), y_top - vp.ry(kHealthHousing.height * 0.5f),
-                vp.rx(kVialX + kHealthHousing.length), y_bot + vp.ry(kBloodHousing.height * 0.5f));
+    content.add(vp.rx(place.left - 2.0f), vp.from_bottom(place.top), vp.rx(place.right), vp.from_bottom(place.bottom));
 
     const float hum_a = fade_in_out(hum_change_timer_, 6.15f, 0.15f, 0.60f) * dyn_a;
     if (hum_a > 0.01f) {
@@ -1066,14 +1348,12 @@ void HudScreen::draw_combat_cluster(UiCanvas& canvas, const HudSnapshot& snap) {
     if (disc_id && disc_alpha_mul > 0.01f) {
         disc_id = canonical_discipline(disc_id);
         const DisciplineIconMeta* dmeta = find_discipline_meta(disc_id);
-        char caption[64] = {};
-        if (std::strcmp(disc_id, "blood_healing") == 0) {
-            std::strncpy(caption, "BLOODHEAL", sizeof(caption) - 1);
-        } else if (std::strcmp(disc_id, "blood_buff") == 0) {
-            std::strncpy(caption, "BLOODBUFF", sizeof(caption) - 1);
-        } else {
-            format_upper_name(disc_id, caption, sizeof(caption));
-        }
+        const std::string disc_title = discipline_display_upper(catalog_, disc_id);
+        const std::string power_title = (catalog_ && disc_level > 0)
+            ? lang::upper(catalog_->discipline_power_name(disc_id, disc_level))
+            : std::string();
+        const std::string& caption_str = !power_title.empty() ? power_title : disc_title;
+        const std::string& sub_caption = !power_title.empty() ? disc_title : std::string();
 
         float mx = weapon_drawn
             ? (fx ? (med_anchor + vp.rx(58.0f)) : (med_anchor - vp.rx(58.0f)))
@@ -1099,17 +1379,26 @@ void HudScreen::draw_combat_cluster(UiCanvas& canvas, const HudSnapshot& snap) {
 
         float cap_a = disc_alpha_mul * disc_caption_alpha_ * dyn_a;
         const float cap_y = fy ? (my - vp.ry(44.0f * disc_scale)) : (my + vp.ry(44.0f * disc_scale));
-        if (cap_a > 0.01f && caption[0]) {
-            canvas.text("hud.disc.cap", caption, mx, cap_y,
+        if (cap_a > 0.01f && !caption_str.empty()) {
+            const int cap_px = vp.font_px(caption_str.size() > 14 ? 11.5f : 13.0f);
+            canvas.text("hud.disc.cap", caption_str.c_str(), mx, cap_y,
                         mul_alpha(theme::kGiltCaption, cap_a),
-                        vp.font_px(13.0f), font_display_.c_str(), 700, 0, 1, 1, theme::kZHudBase + 8);
+                        cap_px, font_display_.c_str(), 700, 0, 1, 1, theme::kZHudBase + 8);
+            if (!sub_caption.empty()) {
+                const float sub_y = fy ? (cap_y - vp.ry(14.5f)) : (cap_y + vp.ry(14.5f));
+                canvas.text("hud.disc.sub", sub_caption.c_str(), mx, sub_y,
+                            mul_alpha(theme::kBoneDim, cap_a * 0.85f),
+                            vp.font_px(10.0f), font_display_.c_str(), 600, 0, 1, 1, theme::kZHudBase + 8);
+                content.add(mx - vp.rx(48.0f), sub_y - vp.ry(6.0f), mx + vp.rx(48.0f), sub_y + vp.ry(6.0f));
+            }
         }
         const float r = 34.0f * disc_scale;
         content.add(mx - vp.rx(r), my - vp.ry(r), mx + vp.rx(r), my + vp.ry(r));
-        if (cap_a > 0.01f && caption[0]) {
+        if (cap_a > 0.01f && !caption_str.empty()) {
             float tw = 0.0f, th = 0.0f;
-            if (!canvas.measure_text(caption, vp.font_px(13.0f), font_display_.c_str(), 700, 0, tw, th)) {
-                tw = vp.rx(9.0f * static_cast<float>(std::strlen(caption)));
+            const int cap_px = vp.font_px(caption_str.size() > 14 ? 11.5f : 13.0f);
+            if (!canvas.measure_text(caption_str.c_str(), cap_px, font_display_.c_str(), 700, 0, tw, th)) {
+                tw = vp.rx(9.0f * static_cast<float>(caption_str.size()));
             }
             content.add(mx - tw * 0.5f, cap_y - vp.ry(8.0f), mx + tw * 0.5f, cap_y + vp.ry(8.0f));
         }
@@ -1180,6 +1469,85 @@ void HudScreen::draw_stealth_and_target(UiCanvas& canvas, const HudSnapshot& /*s
                       mul_alpha(lerp_color(theme::kEyeInk, theme::kEyeDetected, eye_det), xa),
                       mul_alpha(0x000000A0u, xa), theme::kZHudText);
         canvas.stealth_eye("hud.eye", cx, 0.5f, stealth_alpha_ * xa, stealth_open_, stealth_detected_, theme::kZHudText - 3);
+    }
+
+    // Third-person ranged aim reticle: drawn at the engine's exact projected target point
+    // (where shots actually land) whenever a weapon that aims is wielded in third person.
+    if (tp_xh_alpha_ > 0.01f) {
+        const float ta = tp_xh_alpha_;
+        const float tx = tp_crosshair_x_;
+        const float ty = tp_crosshair_y_;
+        const float gap_x = vp.rx(5.5f), len_x = vp.rx(11.0f);
+        const float gap_y = vp.ry(5.5f), len_y = vp.ry(11.0f);
+        const uint32_t sh_col = mul_alpha(0x000000A8u, ta);
+        const uint32_t fg_col = mul_alpha(theme::kBone, ta * 0.94f);
+        const uint32_t rim_col = mul_alpha(0x000000B0u, ta);
+        const float sox = vp.rx(1.0f), soy = vp.ry(1.0f);
+        // Subtle 4-tick aiming brackets + crisp center dot
+        canvas.line("hud.tp.ls", tx - len_x + sox, ty + soy, tx - gap_x + sox, ty + soy, sh_col, 2, theme::kZHudText - 1);
+        canvas.line("hud.tp.rs", tx + gap_x + sox, ty + soy, tx + len_x + sox, ty + soy, sh_col, 2, theme::kZHudText - 1);
+        canvas.line("hud.tp.ts", tx + sox, ty - len_y + soy, tx + sox, ty - gap_y + soy, sh_col, 2, theme::kZHudText - 1);
+        canvas.line("hud.tp.bs", tx + sox, ty + gap_y + soy, tx + sox, ty + len_y + soy, sh_col, 2, theme::kZHudText - 1);
+        canvas.line("hud.tp.l",  tx - len_x, ty, tx - gap_x, ty, fg_col, 1, theme::kZHudText);
+        canvas.line("hud.tp.r",  tx + gap_x, ty, tx + len_x, ty, fg_col, 1, theme::kZHudText);
+        canvas.line("hud.tp.t",  tx, ty - len_y, tx, ty - gap_y, fg_col, 1, theme::kZHudText);
+        canvas.line("hud.tp.b",  tx, ty + gap_y, tx, ty + len_y, fg_col, 1, theme::kZHudText);
+        canvas.circle("hud.tp.dot", tx, ty, vp.ry(2.1f), mul_alpha(theme::kGiltCaption, ta), rim_col, theme::kZHudText + 1);
+    }
+
+    // Scoped weapon crosshair reticle (Remington M700, Bach's M700, Steyr AUG, modded scopes).
+    // Replaces the game's hidden CTargeted scope crosshair without interfering with vtmb-ironsights.
+    if (scope_alpha_ > 0.01f) {
+        const float sa = scope_alpha_;
+        const float sy = 0.5f;
+        const float outer_x = vp.rx(270.0f), outer_y = vp.ry(270.0f);
+        const float inner_x = vp.rx(12.0f),  inner_y = vp.ry(12.0f);
+        const float heavy_x = vp.rx(120.0f), heavy_y = vp.ry(120.0f);
+        const uint32_t dark_col = mul_alpha(0x090708D8u, sa);
+        const uint32_t fine_col = mul_alpha(0xE8DEC8E8u, sa);
+        const uint32_t gilt_col = mul_alpha(theme::kGilt, sa * 0.85f);
+        const int Z = theme::kZHudText + 2;
+
+        // Outer fine scope ring
+        canvas.ring("hud.sc.rg", cx, sy, vp.ry(272.0f), vp.ry(269.5f), mul_alpha(0x0A080AC0u, sa), 0, 0.0f, 360.0f, Z - 1);
+        canvas.ring("hud.sc.rg2", cx, sy, vp.ry(269.5f), vp.ry(268.2f), mul_alpha(theme::kGilt, sa * 0.45f), 0, 0.0f, 360.0f, Z);
+
+        // Outer heavy duplex posts
+        canvas.line("hud.sc.hl", cx - outer_x, sy, cx - heavy_x, sy, dark_col, 3, Z);
+        canvas.line("hud.sc.hr", cx + heavy_x, sy, cx + outer_x, sy, dark_col, 3, Z);
+        canvas.line("hud.sc.ht", cx, sy - outer_y, cx, sy - heavy_y, dark_col, 3, Z);
+        canvas.line("hud.sc.hb", cx, sy + heavy_y, cx, sy + outer_y, dark_col, 3, Z);
+
+        // Inner fine crosshairs (shadow + crisp bone wire)
+        canvas.line("hud.sc.fls", cx - heavy_x, sy + vp.ry(1.0f), cx - inner_x, sy + vp.ry(1.0f), dark_col, 1, Z);
+        canvas.line("hud.sc.frs", cx + inner_x, sy + vp.ry(1.0f), cx + heavy_x, sy + vp.ry(1.0f), dark_col, 1, Z);
+        canvas.line("hud.sc.fts", cx + vp.rx(1.0f), sy - heavy_y, cx + vp.rx(1.0f), sy - inner_y, dark_col, 1, Z);
+        canvas.line("hud.sc.fbs", cx + vp.rx(1.0f), sy + inner_y, cx + vp.rx(1.0f), sy + heavy_y, dark_col, 1, Z);
+        canvas.line("hud.sc.fl",  cx - heavy_x, sy, cx - inner_x, sy, fine_col, 1, Z + 1);
+        canvas.line("hud.sc.fr",  cx + inner_x, sy, cx + heavy_x, sy, fine_col, 1, Z + 1);
+        canvas.line("hud.sc.ft",  cx, sy - heavy_y, cx, sy - inner_y, fine_col, 1, Z + 1);
+        canvas.line("hud.sc.fb",  cx, sy + inner_y, cx, sy + heavy_y, fine_col, 1, Z + 1);
+
+        // Rangefinder mil-ticks along each fine arm
+        char tid[32];
+        static const float kTickDist[3] = { 34.0f, 64.0f, 94.0f };
+        for (int k = 0; k < 3; ++k) {
+            const float dx = vp.rx(kTickDist[k]);
+            const float dy = vp.ry(kTickDist[k]);
+            const float tw = vp.rx(k == 1 ? 5.5f : 3.5f);
+            const float th = vp.ry(k == 1 ? 5.5f : 3.5f);
+            std::snprintf(tid, sizeof(tid), "hud.sc.tl%d", k);
+            canvas.line(tid, cx - dx, sy - th, cx - dx, sy + th, gilt_col, 1, Z + 1);
+            std::snprintf(tid, sizeof(tid), "hud.sc.tr%d", k);
+            canvas.line(tid, cx + dx, sy - th, cx + dx, sy + th, gilt_col, 1, Z + 1);
+            std::snprintf(tid, sizeof(tid), "hud.sc.tt%d", k);
+            canvas.line(tid, cx - tw, sy - dy, cx + tw, sy - dy, gilt_col, 1, Z + 1);
+            std::snprintf(tid, sizeof(tid), "hud.sc.tb%d", k);
+            canvas.line(tid, cx - tw, sy + dy, cx + tw, sy + dy, gilt_col, 1, Z + 1);
+        }
+
+        // Exact center aiming point (crimson-gilt pinpoint with dark halo)
+        canvas.circle("hud.sc.dot", cx, sy, vp.ry(2.3f), mul_alpha(theme::kEyeDetected, sa), dark_col, Z + 2);
     }
 
     // Look-Target Name close to crosshair (y = 612 at 1080p) with tapered gilt needle underline,
@@ -1337,7 +1705,8 @@ void HudScreen::draw_pickup_prompt(UiCanvas& canvas) {
         strip_w += toks[i].w;
     }
 
-    const char* key_str = pickup_shown_.key_label.empty() ? "E" : pickup_shown_.key_label.c_str();
+    const char* raw_key = pickup_shown_.key_label.empty() ? "E" : pickup_shown_.key_label.c_str();
+    const char* key_str = (current_input_mode() == InputMode::Gamepad) ? "A" : raw_key;
     const int key_px  = vp.font_px(12.5f);
     const int verb_px = vp.font_px(has_title ? 15.0f : 16.0f);
     const float kw = show_keycap
@@ -1959,7 +2328,8 @@ void HudScreen::draw_tutorial_popup(UiCanvas& canvas) {
         const float hr_y = mf.y(y0_ref + card_h_ref - 56.0f) + y_off;
         canvas.box("hud.tut.hr", mf.x(x0_ref + 48.0f), hr_y, mf.dw(card_w_ref - 96.0f), mf.dh(1.0f),
                    mul_alpha(0xC9A35C36u, a), 0, Z + 5);
-        std::string prompt_clean = tut_shown_.prompt;
+        // The game's own words name the mouse button.
+        std::string prompt_clean = current_input_mode() == InputMode::Gamepad ? "Press A to continue" : tut_shown_.prompt;
         if (!prompt_clean.empty()) {
             prompt_clean[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(prompt_clean[0])));
         }
@@ -2103,8 +2473,9 @@ void HudScreen::draw_feeding_bar(UiCanvas& canvas) {
     const int Z = theme::kZHudText + 10;
 
     // Symmetrical double-rounded pre-lit brass vial matching the health & blood tubes.
-    const float vial_w = vp.rx(kFeedHousing.length);
-    const float vial_h = vp.ry(kFeedHousing.height);
+    const BarSize size = bar_size(kFeedHousing, bar_look(), bar_look().other_length);
+    const float vial_w = vp.rx(size.length);
+    const float vial_h = vp.ry(size.height);
     const float vial_x = cx - vial_w * 0.5f;
     const float vial_cy = vp.ry(72.0f);
 
@@ -2120,6 +2491,9 @@ void HudScreen::draw_feeding_bar(UiCanvas& canvas) {
     VialBarSpec fd_vial;
     fd_vial.x              = vial_x;
     fd_vial.cy             = vial_cy;
+    fd_vial.w              = vial_w;
+    fd_vial.h              = vial_h;
+    fd_vial.style          = bar_look().style;
     fd_vial.housing        = &kFeedHousing;
     fd_vial.value          = clampf(feed_smooth_, 0.0f, 1.0f);
     fd_vial.trail          = clampf(feed_trail_, fd_vial.value, 1.0f);
@@ -2129,16 +2503,7 @@ void HudScreen::draw_feeding_bar(UiCanvas& canvas) {
     fd_vial.slosh          = feed_slosh_;
     fd_vial.flip_x         = fx;
     fd_vial.flip_y         = fy;
-    fd_vial.wave_px        = 1.4f;
-    fd_vial.wave_speed     = 0.7f;
-    fd_vial.bubbles        = 4;
-    fd_vial.bubble_color   = 0xA8303A70u;
-    fd_vial.body_color     = theme::kBloodBody;
-    fd_vial.rim_color      = theme::kBloodRim;
-    fd_vial.shimmer_tint   = 0xB8202C40u;
-    fd_vial.meniscus_color = 0xB82A3498u;
-    fd_vial.trail_color    = theme::kTrailBlood;
-    fd_vial.cap_color      = theme::kGilt;
+    dress_feeding(fd_vial);
     fd_vial.z_base         = Z;
     canvas.vial_bar("hud.fd", fd_vial);
 }
@@ -2151,8 +2516,9 @@ void HudScreen::draw_progress_bar(UiCanvas& canvas) {
     const int Z = theme::kZHudText + 10;
 
     // Pointed-finial brass & glass vial at lower-center (inspired by vanilla VTMB's lockpick bar).
-    const float vial_w = vp.rx(kProgressHousing.length);
-    const float vial_h = vp.ry(kProgressHousing.height);
+    const BarSize size = bar_size(kProgressHousing, bar_look(), bar_look().other_length);
+    const float vial_w = vp.rx(size.length);
+    const float vial_h = vp.ry(size.height);
     const float vial_x = cx - vial_w * 0.5f;
     const float vial_cy = vp.from_bottom(176.0f);
 
@@ -2191,7 +2557,7 @@ void HudScreen::draw_progress_bar(UiCanvas& canvas) {
                   mul_alpha(0xFFFFFF9Cu, a), Z - 4);
 
     // Crisp uppercase Cinzel caption centered cleanly above the brass tube
-    const float lbl_y = vial_cy - vp.ry(23.0f);
+    const float lbl_y = vial_cy - vial_h * 0.5f - vp.ry(12.5f);
     const int lbl_px = vp.font_px(14.5f);
     const uint32_t lbl_col = (prog_result_state_ == 2) ? theme::kAlarm
                            : (prog_result_state_ == 1) ? 0xF5D98EFFu
@@ -2205,6 +2571,9 @@ void HudScreen::draw_progress_bar(UiCanvas& canvas) {
     VialBarSpec pg_vial;
     pg_vial.x          = vial_x;
     pg_vial.cy         = vial_cy;
+    pg_vial.w          = vial_w;
+    pg_vial.h          = vial_h;
+    pg_vial.style      = bar_look().style;
     pg_vial.housing    = &kProgressHousing;
     pg_vial.value      = clampf(prog_smooth_, 0.0f, 1.0f);
     pg_vial.trail      = pg_vial.value;
@@ -2212,32 +2581,38 @@ void HudScreen::draw_progress_bar(UiCanvas& canvas) {
     pg_vial.pulse      = (prog_result_state_ == 2) ? (0.5f + 0.5f * std::sin(clock_ * 8.0f)) : 0.0f;
     pg_vial.time       = clock_ + 17.0f;
     pg_vial.slosh      = 0.0f;
-    pg_vial.wave_px    = 1.1f;
-    pg_vial.wave_speed = 0.85f;
-    pg_vial.bubbles    = (prog_result_state_ == 2) ? 0 : 3;
-    if (prog_result_state_ == 2) {
-        pg_vial.body_color     = 0x641018FFu;
-        pg_vial.rim_color      = 0xB41824FFu;
-        pg_vial.shimmer_tint   = 0xA8162248u;
-        pg_vial.meniscus_color = 0xBE202C98u;
-        pg_vial.bubble_color   = 0xB4182460u;
-    } else if (prog_result_state_ == 1) {
-        pg_vial.body_color     = 0xB88C34FFu;
-        pg_vial.rim_color      = 0xF8DE8CFFu;
-        pg_vial.shimmer_tint   = 0xFFE69858u;
-        pg_vial.meniscus_color = 0xFFF0B4A8u;
-        pg_vial.bubble_color   = 0xFFE8A070u;
-    } else {
-        pg_vial.body_color     = 0x8F6828FFu;
-        pg_vial.rim_color      = 0xE6C26EFFu;
-        pg_vial.shimmer_tint   = 0xE8C46E44u;
-        pg_vial.meniscus_color = 0xF0D28498u;
-        pg_vial.bubble_color   = 0xE6C26E66u;
-    }
-    pg_vial.trail_color = pg_vial.body_color;
-    pg_vial.cap_color   = theme::kGilt;
+    dress_progress(pg_vial, prog_result_state_);
     pg_vial.z_base      = Z;
     canvas.vial_bar("hud.pg", pg_vial);
+}
+
+void HudScreen::draw_bar_preview(UiCanvas& canvas, float x, float cy, float step, float alpha, float time, int z) {
+    const UiViewport& vp = canvas.viewport();
+    const BarLook& look = bar_look();
+    const auto bar = [&](const char* id, const VialHousing& hz, float length, float value, float trail, int kind) {
+        const BarSize size = bar_size(hz, look, length);
+        VialBarSpec b;
+        b.w = vp.rx(size.length);
+        b.h = vp.ry(size.height);
+        b.x = x;
+        b.cy = cy + step * static_cast<float>(kind);
+        b.style = look.style;
+        b.housing = &hz;
+        b.value = value;
+        b.trail = trail;
+        b.alpha = alpha;
+        b.time = time + 11.0f * static_cast<float>(kind);
+        if (kind == 0) dress_health(b, 0.0f);
+        else if (kind == 1) dress_blood(b);
+        else if (kind == 2) dress_feeding(b);
+        else dress_progress(b, 0);
+        b.z_base = z;
+        canvas.vial_bar(id, b);
+    };
+    bar("pv.hp", kHealthHousing, look.health_length, 0.72f, 0.84f, 0);
+    bar("pv.bp", kBloodHousing, look.blood_length, 8.0f / 15.0f, 8.0f / 15.0f, 1);
+    bar("pv.fd", kFeedHousing, look.other_length, 0.64f, 0.70f, 2);
+    bar("pv.pg", kProgressHousing, look.other_length, 0.40f, 0.40f, 3);
 }
 
 void HudScreen::draw_status_effects(UiCanvas& canvas) {

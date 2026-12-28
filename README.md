@@ -6,15 +6,18 @@ native plugin for the [Bloodlines Script Extender (BLSE)](https://github.com/bbn
 
 ## What it changes
 
-- **HUD:** glass vials for health and blood, the weapon in hand with its ammunition, the selected Discipline,
-  a stealth eye at the crosshair, quest and item notices. It can hide itself while nothing happens.
+- **HUD:** health, blood, feeding and progress bars in nine styles with adjustable size and color (glass vials by
+  default), the weapon in hand with its ammunition, the selected Discipline and Available Disciplines list,
+  third-person aim and scope reticles, a stealth eye at the crosshair, quest and item notices. It can hide itself
+  while nothing happens.
 - **Inventory, character sheet, journal and upgrades** in one set of menus, with sortable lists, search, item
   descriptions and a 3D preview.
 - **Shops and containers:** a full buy and sell screen, and a small quick loot list at the crosshair.
 - **Dialogue:** a new conversation box. Replies can be clicked, and Discipline and skill replies have a style of
   their own.
 - **Character creation**, the **main menu**, the **Esc menu** and the **loading screens**.
-- **Mod Configuration Menu (MCM):** settings of GiltUI and of your other mods, in the game.
+- **Mod Configuration Menu (MCM):** settings of GiltUI and of your other mods, in the game, with a color picker and
+  live bar preview.
 - **Layout editor:** move and scale the parts of the interface, and save the result as a preset.
 - **Small comforts:** dropped items land in front of you instead of shooting up into the air, and dropped
   stackable items stay on the ground until you pick them up.
@@ -27,10 +30,11 @@ Almost every part can be switched off on its own in the MCM. Two parts are off u
 ## Requirements
 
 - *Vampire: The Masquerade – Bloodlines* with the **Unofficial Patch**.
-- [BLSE](https://github.com/bbnng/bloodlines-script-extender) **0.8** or newer, **0.8.3** recommended: with an older one,
-  costs, limits and the blood pool of other mods are not shown and the crosshair stays on in third person. Before 0.8.2, the
-  main menu's buttons do nothing as soon as another mod gives them sounds. Head bob and the stained-glass character sheet
-  need **0.8.1**.
+- [BLSE](https://github.com/bbnng/bloodlines-script-extender) **0.8** or newer, **0.8.6** recommended: with an older one,
+  the Available Disciplines list, third-person aim reticle, scoped weapon reticle and character history display stay
+  inactive; before 0.8.3, costs, limits and the blood pool of other mods are not shown and the crosshair stays on in
+  third person; before 0.8.2, the main menu's buttons do nothing as soon as another mod gives them sounds; head bob and
+  the stained-glass character sheet need **0.8.1**.
 
 Works in single player and with Memory Limit Expansion's split mode. If Advanced Character Creation is
 installed, its editor becomes a step of character creation.

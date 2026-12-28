@@ -75,6 +75,8 @@ public:
 
     // Live weapon ammo override from BLSE weapon_selection (weapon currently in hand).
     void set_active_weapon_ammo(const char* weapon_class, int clip, int clip_size, int reserve);
+    void set_player_history(int history_id) { player_history_id_ = history_id; }
+    int player_history() const { return player_history_id_; }
     void set_layout(const LayoutConfig* cfg) { layout_ = cfg; }
 
     // Input event handlers (called from giltui.cpp only when menu is open).
@@ -113,7 +115,21 @@ public:
     SortColumn sort_column() const { return sort_col_; }
     bool sort_ascending() const { return sort_asc_; }
     int journal_hub_filter() const { return j_hub_filter_; }
+    JournalFilter journal_filter() const { return j_filter_; }
     const std::string& inventory_search() const { return inv_search_; }
+    bool is_inspect_modal_open() const { return modal_ == ModalKind::Inspect; }
+    bool is_scene_active() const { return scene_active_; }
+    float modal_scroll_px() const { return modal_scroll_px_; }
+    float modal_max_scroll_px() const { return modal_max_scroll_px_; }
+    float letter_scroll_px() const { return letter_scroll_px_; }
+    float letter_max_scroll_px() const { return letter_max_scroll_px_; }
+    void scroll_modal(float delta_ref_px);
+    void scroll_letter(float delta_ref_px);
+    // Controller shoulder/trigger helpers: LB/RB switches top-level menu tabs; LT/RT switches categories/sub-tabs/pages.
+    void step_tab(int dir);
+    void step_subtab(int dir);
+    void rotate_scene(float delta_yaw, float delta_pitch);
+    void set_list_held(bool held) { list_held_ = held; } // the stat sheet as a list, as holding Alt does
     int hud_parts_mask_while_open() const;
 
 private:
@@ -273,8 +289,10 @@ private:
     float cursor_y_ = 0.5f;
 
     // Character tab state
-    int char_hover_kind_ = 0; // 0=attr, 1=ability, 2=disc
+    int char_hover_kind_ = 0; // 0=attr, 1=ability, 2=disc, 3=history
     int char_hover_idx_ = 0;
+    bool list_held_ = false;
+    int player_history_id_ = -1; // m_iVHistoryID (index in histories000.txt, -1 none)
     bool rose_on_ = false;
     RoseSheet rose_;
     bool rose_over_shell_ = false; // it came from the journal, whose frame stays under it while it fades in
@@ -299,11 +317,16 @@ private:
     std::vector<DisplayJournalRow> journal_rows_;
     int j_selected_ = 0;
     int j_scroll_ = 0;
+    float letter_scroll_px_ = 0.0f;
+    float letter_max_scroll_px_ = 0.0f;
+    std::string letter_scroll_key_;
 
     // Modal state
     ModalKind modal_ = ModalKind::None;
     std::string modal_item_cls_;
     std::string modal_item_name_;
+    float modal_scroll_px_ = 0.0f;
+    float modal_max_scroll_px_ = 0.0f;
 };
 
 } // namespace giltui

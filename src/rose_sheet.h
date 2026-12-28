@@ -16,7 +16,7 @@ namespace giltui {
 // where everything is in the pictures.
 class RoseSheet {
 public:
-    enum class Kind { Clan, Attribute, Ability, Discipline, Humanity, Masquerade };
+    enum class Kind { Clan, Attribute, Ability, Discipline, Humanity, Masquerade, History };
     struct Selection {
         Kind kind = Kind::Clan;
         int index = 0; // in the order of kAttributeDefs / kAbilityDefs / kDisciplineDefs
@@ -29,6 +29,7 @@ public:
         const TraitRules* rules = nullptr; // how high each trait goes
         const char* clan = "";          // the clan's name
         std::string place;              // where the character is
+        int history_id = -1;            // m_iVHistoryID (index in histories000.txt, -1 none)
         const char* font_display = "";
         const char* font_text = "";
         const char* font_caps = "";     // capitals with air between them
