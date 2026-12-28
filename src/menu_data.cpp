@@ -770,6 +770,14 @@ void MenuCatalog::parse_histories(const char* text) {
         }
         return trim_copy(out);
     };
+    // The Unofficial Patch writes "Advantage: +1 to Perception.": the word is GiltUI's heading already.
+    auto without_label = [](const std::string& text, const char* label) -> std::string {
+        for (const std::string& word : {std::string(label), lang::tr(std::string(label))}) {
+            const std::string start = to_lower(word) + ":";
+            if (to_lower(text).compare(0, start.size(), start) == 0) return trim_copy(text.substr(start.size()));
+        }
+        return text;
+    };
 
     for (size_t i = 0; i < toks.size(); ++i) {
         const KvTok& t = toks[i];
@@ -810,8 +818,8 @@ void MenuCatalog::parse_histories(const char* text) {
                 if (kl == "name") cur.name = trim_copy(v);
                 else if (kl == "internalname") cur.internal_name = trim_copy(v);
                 else if (kl == "description") cur.description = clean_multiline(v);
-                else if (kl == "shortdescription") cur.advantage = clean_multiline(v);
-                else if (kl == "shortpenaltydescription") cur.penalty = clean_multiline(v);
+                else if (kl == "shortdescription") cur.advantage = without_label(clean_multiline(v), "Advantage");
+                else if (kl == "shortpenaltydescription") cur.penalty = without_label(clean_multiline(v), "Penalty");
             }
             ++i;
         }

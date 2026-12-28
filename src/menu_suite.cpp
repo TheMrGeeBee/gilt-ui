@@ -509,6 +509,9 @@ int MenuSuite::tween_dir_from_cursor(float rx, float ry) const {
     return (dx > 0.0f) ? 1 : 3;
 }
 
+// Studied or drunk, and gone or spent: a click in the list opens its window first.
+static bool used_up_at_once(const ItemCatalogMeta& meta) { return meta.is_skill_book || meta.is_chalice; }
+
 void MenuSuite::open_inspect_modal_for_selected(bool play_sfx) {
     if (inv_selected_ < 0 || inv_selected_ >= static_cast<int>(filtered_items_.size())) return;
     const auto& r = filtered_items_[static_cast<size_t>(inv_selected_)];
@@ -529,6 +532,17 @@ void MenuSuite::scroll_modal(float delta_ref_px) {
 
 void MenuSuite::scroll_letter(float delta_ref_px) {
     letter_scroll_px_ = clampf(letter_scroll_px_ + delta_ref_px, 0.0f, std::max(0.0f, letter_max_scroll_px_));
+}
+
+void MenuSuite::use_inspected_item() {
+    modal_ = ModalKind::None; // the footer behind it says why a book cannot be studied
+    for (size_t i = 0; i < filtered_items_.size(); ++i) { // the list may have changed since the window was opened
+        const ItemCatalogMeta* meta = filtered_items_[i].meta;
+        if (!meta || meta->classname != modal_item_cls_) continue;
+        inv_selected_ = static_cast<int>(i);
+        run_primary_inventory_action();
+        return;
+    }
 }
 
 void MenuSuite::open_inspect_modal_for_preview() {
@@ -974,6 +988,8 @@ void MenuSuite::on_key_down(const char* key_name, const char* context) {
             modal_scroll_px_ = 0.0f;
         } else if (k == "end") {
             modal_scroll_px_ = std::max(0.0f, modal_max_scroll_px_);
+        } else if (used_up_at_once(catalog_.item_meta(modal_item_cls_)) && (k == "e" || k == "enter" || k == "kp_enter")) {
+            use_inspected_item(); // Enter is also a controller's A, which the prompt shows for E
         } else if (k == "f" || k == "enter" || k == "space") {
             modal_ = ModalKind::None;
             play_sound(UiSound::Close);
@@ -1350,6 +1366,7 @@ void MenuSuite::on_hud_click(const char* id, const char* button, float x, float 
 
     // Modal clicks (including clicking outside the modal card to dismiss)
     if (modal_ == ModalKind::Inspect) {
+        if (eid == "ms.mod.use") { use_inspected_item(); return; }
         if (eid == "ms.mod.cl" || eid == "ms.mod.dim") { modal_ = ModalKind::None; play_sound(UiSound::Close); return; }
         return;
     }
@@ -1401,7 +1418,9 @@ void MenuSuite::on_hud_click(const char* id, const char* button, float x, float 
         int idx = inv_scroll_ + slot;
         if (idx >= 0 && idx < static_cast<int>(filtered_items_.size())) {
             inv_selected_ = idx;
-            run_primary_inventory_action();
+            const ItemCatalogMeta* meta = filtered_items_[static_cast<size_t>(idx)].meta;
+            if (meta && used_up_at_once(*meta)) open_inspect_modal_for_selected(true);
+            else run_primary_inventory_action();
         }
         return;
     }
@@ -4123,16 +4142,12 @@ void MenuSuite::draw_modal(UiCanvas& canvas, float alpha) {
                         mul_alpha(theme::kGiltCaption, alpha * 0.90f), mf.font(14.0f), caps, 700, 0, 2, 1, Z + 12);
         }
 
-        if (scrollable) {
-            const Prompt ps[2] = {
-                {"ms.mod.k0", nullptr, "W/S / Wheel", "Scroll"},
-                {"ms.mod.k1", "ms.mod.cl", "Esc", "Close"},
-            };
-            centred_prompts(ps, 2, mf.y(y0 + h - 40.0f));
-        } else {
-            const Prompt ps[1] = {{"ms.mod.k1", "ms.mod.cl", "Esc", "Close"}};
-            centred_prompts(ps, 1, mf.y(y0 + h - 40.0f));
-        }
+        Prompt ps[3];
+        int n = 0;
+        if (scrollable) ps[n++] = {"ms.mod.k0", nullptr, "W/S / Wheel", "Scroll"};
+        if (used_up_at_once(meta)) ps[n++] = {"ms.mod.k2", "ms.mod.use", "E", meta.is_chalice ? "Drink" : "Study"};
+        ps[n++] = {"ms.mod.k1", "ms.mod.cl", "Esc", "Close"};
+        centred_prompts(ps, n, mf.y(y0 + h - 40.0f));
     }
 }
 

@@ -1685,13 +1685,13 @@ void CreationUI::draw_begin(UiCanvas& canvas, const CreationView& v, float a) {
     if (hdef && (!hdef->advantage.empty() || !hdef->penalty.empty())) {
         const float hw = kInR - 556.0f;
         if (!hdef->advantage.empty()) {
-            const std::string adv_line = "+ " + hdef->advantage;
+            const std::string adv_line = (hdef->advantage[0] == '+' ? "" : "+ ") + hdef->advantage; // not "+ +1 to Perception."
             const ClipRect ha_clip{true, mf.x(554.0f), mf.y(768.0f), mf.dw(hw + 4.0f), mf.dh(48.0f)};
             canvas.text("cc.b.ha", adv_line.c_str(), mf.x(556.0f), mf.y(770.0f), mul_alpha(kGiltHi, a),
                         mf.font(15.5f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(hw), 1.10f, false, ha_clip);
         }
         if (!hdef->penalty.empty()) {
-            const std::string pen_line = "\xE2\x88\x92 " + hdef->penalty;
+            const std::string pen_line = (hdef->penalty[0] == '-' ? "" : "\xE2\x88\x92 ") + hdef->penalty;
             const ClipRect hp_clip{true, mf.x(554.0f), mf.y(820.0f), mf.dw(hw + 4.0f), mf.dh(48.0f)};
             canvas.text("cc.b.hp", pen_line.c_str(), mf.x(556.0f), mf.y(822.0f), mul_alpha(kRose, a),
                         mf.font(15.5f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(hw), 1.10f, false, hp_clip);
