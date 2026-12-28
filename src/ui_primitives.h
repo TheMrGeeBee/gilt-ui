@@ -3,6 +3,7 @@
 
 #include "blse_api.h"
 #include "ui_theme.h"
+#include "bars.h"
 #include "vial_housing.h"
 #include <cstdint>
 #include <string>
@@ -90,10 +91,14 @@ struct VialBarSpec {
     int z_base = theme::kZHudBase;
     bool flip_x = false;       // Mirror housing & fill right-to-left (for right-side HUD placement)
     bool flip_y = false;       // Mirror housing vertically
-    // A pre-lit brass housing. When set, x is the housing's left end,
-    // w and h are ignored (the fluid fills the housing's glass window) and the housing image is
-    // drawn on top of the fluid.
+    // A pre-lit brass housing. When set, x is the housing's left end, w and h
+    // are the housing's size (0: its own), the fluid fills its glass window and its image is drawn on top.
     const VialHousing* housing = nullptr;
+    // The other styles (bars.cpp) fill x, cy, w, h with plain shapes in these colours.
+    BarStyle style = BarStyle::Vial;
+    uint32_t plain_lo = 0x6E0A16FFu;      // The filling at its start
+    uint32_t plain_hi = 0xD8303CFFu;      // ... and at its end
+    uint32_t plain_trail = 0xD8CCB868u;   // What was just lost
 };
 
 struct MedallionSpec {

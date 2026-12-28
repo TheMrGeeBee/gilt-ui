@@ -72,16 +72,19 @@ uint32_t next_char(const char* s, size_t left, size_t& n) {
 size_t utf8_part(const std::string& s, bool& cut_off) {
     cut_off = false;
     size_t i = 0;
+    bool letters = false; // UTF-8 beyond ASCII so far
     while (i < s.size()) {
         size_t n = 1;
         if (next_char(s.data() + i, s.size() - i, n) == 0xFFFFFFFFu) {
             const unsigned char c = static_cast<unsigned char>(s[i]);
-            const size_t want = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 0;
-            bool tail = i > 0 && want && s.size() - i < want;
+            const size_t want = c >= 0xF5 ? 0 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 0;
+            // One such byte after plain ASCII is the last letter of an old code page ("Caf\xE9"), not a cut.
+            bool tail = i > 0 && want && s.size() - i < want && (letters || s.size() - i > 1);
             for (size_t k = i + 1; tail && k < s.size(); ++k) tail = (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80;
             cut_off = tail;
             return i;
         }
+        letters = letters || n > 1;
         i += n;
     }
     return i;
@@ -625,6 +628,11 @@ std::string from_game(const std::string& bytes) {
     const size_t good = utf8_part(bytes, cut_off);
     if (good >= bytes.size()) return bytes;
     return cut_off ? bytes.substr(0, good) : from_page(bytes, st.game_page);
+}
+
+std::string typed(const std::string& bytes) {
+    bool cut_off = false;
+    return utf8_part(bytes, cut_off) >= bytes.size() ? bytes : from_page(bytes, CP_ACP);
 }
 
 std::string cut(const std::string& s, size_t bytes) {

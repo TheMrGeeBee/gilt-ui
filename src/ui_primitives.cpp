@@ -893,6 +893,18 @@ void UiCanvas::sigil_drop(const char* prefix, float cx, float cy, float alpha, i
 }
 
 void UiCanvas::vial_bar(const char* prefix, const VialBarSpec& s) {
+    if (s.style != BarStyle::Vial) {
+        if (s.alpha <= 0.005f) return;
+        Hasher look;
+        look.val(s.x); look.val(s.cy); look.val(s.w); look.val(s.h); look.val(s.value); look.val(s.trail);
+        look.val(s.alpha); look.val(s.pulse); look.val(s.z_base); look.val(s.flip_x); look.val(s.style);
+        if (bar_style_moves(s.style)) look.val(vial_time(s.time));
+        look.val(s.plain_lo); look.val(s.plain_hi); look.val(s.plain_trail);
+        if (keep_group(prefix, look.value())) return;
+        const GroupEnd plain_end{this};
+        draw_plain_bar(*this, prefix, s);
+        return;
+    }
     if (!s.housing || !s.housing->path) {
         vial_tube(prefix, s, false);
         return;
@@ -903,17 +915,20 @@ void UiCanvas::vial_bar(const char* prefix, const VialBarSpec& s) {
     key.val(vial_time(s.time)); key.val(s.slosh); key.val(s.wave_px); key.val(s.wave_speed); key.val(s.bubbles);
     key.val(s.body_color); key.val(s.rim_color); key.val(s.shimmer_tint); key.val(s.meniscus_color);
     key.val(s.bubble_color); key.val(s.trail_color); key.val(s.cap_color); key.val(s.z_base);
-    key.val(s.flip_x); key.val(s.flip_y); key.val(s.housing);
+    key.val(s.flip_x); key.val(s.flip_y); key.val(s.housing); key.val(s.w); key.val(s.h);
     if (keep_group(prefix, key.value())) return;
     const GroupEnd group_end{this};
     const VialHousing& hz = *s.housing;
     // The fluid fills the housing's glass window; the housing (metal, and what lies on the glass:
     // its shadows, streaks, ticks, dried blood) goes on top.
     VialBarSpec g = s;
-    const float wx0 = s.flip_x ? (hz.length - hz.window_x1) : hz.window_x0;
-    g.x = s.x + vp_.rx(wx0);
-    g.w = vp_.rx(hz.window_x1 - hz.window_x0);
-    g.h = vp_.ry(hz.window_h);
+    // Thicker: the whole image grows. Longer: only the glass between the brass ends does.
+    const float thick = s.h > 0.0f ? s.h / vp_.ry(hz.height) : 1.0f;
+    const float length = s.w > 0.0f ? s.w / vp_.rx(1.0f) : hz.length;
+    const float end_l = hz.window_x0 * thick, end_r = (hz.length - hz.window_x1) * thick;
+    g.x = s.x + vp_.rx(s.flip_x ? end_r : end_l);
+    g.w = vp_.rx(std::max(1.0f, length - end_l - end_r));
+    g.h = vp_.ry(hz.window_h * thick);
     vial_tube(prefix, g, true);
 
     // Low-level warning: the brass takes a faint red glow with the pulse
@@ -922,9 +937,25 @@ void UiCanvas::vial_bar(const char* prefix, const VialBarSpec& s) {
     part_id(id, prefix, ".hs");
     const float u0 = s.flip_x ? 1.0f : 0.0f, u1 = s.flip_x ? 0.0f : 1.0f;
     const float v0 = s.flip_y ? 1.0f : 0.0f, v1 = s.flip_y ? 0.0f : 1.0f;
-    sprite(id, hz.path, s.x - vp_.rx(hz.margin), s.cy - vp_.ry(hz.height * 0.5f + hz.margin),
-           vp_.rx(hz.length + 2.0f * hz.margin), vp_.ry(hz.height + 2.0f * hz.margin),
-           mul_alpha(tint, s.alpha), s.z_base + 9, 0.0f, false, u0, v0, u1, v1);
+    const float hx = s.x - vp_.rx(hz.margin * thick), hy = s.cy - vp_.ry((hz.height * 0.5f + hz.margin) * thick);
+    const float hh = vp_.ry((hz.height + 2.0f * hz.margin) * thick);
+    const float own = (hz.length + 2.0f * hz.margin) * thick, whole = length + 2.0f * hz.margin * thick;
+    if (std::fabs(whole - own) < 0.5f) {
+        sprite(id, hz.path, hx, hy, vp_.rx(own), hh, mul_alpha(tint, s.alpha), s.z_base + 9, 0.0f, false, u0, v0, u1, v1);
+        return;
+    }
+    // Three pieces: the ends up to where the window's round corners stop, and the straight glass between them.
+    const float full = hz.length + 2.0f * hz.margin, round = hz.window_h * 0.5f + 2.0f;
+    float cut_l = hz.margin + hz.window_x0 + round, cut_r = hz.margin + (hz.length - hz.window_x1) + round;
+    if (s.flip_x) std::swap(cut_l, cut_r);
+    const auto on_pixel = [&](float x) { return std::round(x * static_cast<float>(vp_.width)) / static_cast<float>(vp_.width); };
+    const float xa = on_pixel(hx + vp_.rx(cut_l * thick)), xb = on_pixel(hx + vp_.rx(whole - cut_r * thick));
+    const float ua = u0 + (u1 - u0) * cut_l / full, ub = u1 - (u1 - u0) * cut_r / full;
+    sprite(id, hz.path, hx, hy, xa - hx, hh, mul_alpha(tint, s.alpha), s.z_base + 9, 0.0f, false, u0, v0, ua, v1);
+    part_id(id, prefix, ".hm");
+    sprite(id, hz.path, xa, hy, xb - xa, hh, mul_alpha(tint, s.alpha), s.z_base + 9, 0.0f, false, ua, v0, ub, v1);
+    part_id(id, prefix, ".he");
+    sprite(id, hz.path, xb, hy, hx + vp_.rx(whole) - xb, hh, mul_alpha(tint, s.alpha), s.z_base + 9, 0.0f, false, ub, v0, u1, v1);
 }
 
 void UiCanvas::vial_tube(const char* prefix, const VialBarSpec& s, bool framed) {

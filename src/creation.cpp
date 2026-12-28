@@ -447,7 +447,12 @@ bool CreationUI::draw(UiCanvas& canvas, const CreationView& v, float dt) {
     // The Base page's one description box shows the clan or the history changed last: each is kept by
     // its title so the Clan and Identity steps always show their own.
     if (!trim(v.base_title).empty() && !trim(v.base_text).empty()) base_desc_[upper(trim(v.base_title))] = trim(v.base_text);
-    if (v.mode == CreationView::Mode::Wizard && origin_focus_ >= 0 && v.question_number <= 0 && hovered_.empty())
+    if (v.question_number != last_question_) { // the next question: nothing chosen yet
+        last_question_ = v.question_number;
+        origin_focus_ = -1;
+        if (starts(hovered_, "cc.a")) hovered_.clear();
+    }
+    if (v.mode == CreationView::Mode::Wizard && origin_focus_ >= 0 && hovered_.empty())
         hovered_ = "cc.a" + std::to_string(origin_focus_);
     if (step_ == kAppearance && !v.have_acc) step_ = kBegin;
     appear_ = std::min(1.0f, appear_ + dt / 0.35f);
@@ -553,7 +558,7 @@ void CreationUI::draw_esc_menu(UiCanvas& canvas, float a) {
         y += step;
     }
 
-    canvas.text("cc.esc.ht", "Press Esc to resume", mf.x(960.0f), mf.y(py + ph - 24.0f),
+    canvas.text("cc.esc.ht", current_input_mode() == InputMode::Gamepad ? "Press B to resume" : "Press Esc to resume", mf.x(960.0f), mf.y(py + ph - 24.0f),
                 mul_alpha(kDim, a), mf.font(15.5f), text_face_, 400, BLSE_FONT_ITALIC, 1, 1, Z + 6);
 }
 
@@ -662,7 +667,9 @@ void CreationUI::draw_origin(UiCanvas& canvas, const CreationView& v, float a) {
             canvas.text(id, "SPOILERS", mf.x(x + cw * 0.5f), mf.y(y + 278.0f), mul_alpha(kAlarm, veil), mf.font(14.0f), caps_face_, 700, 0, 1, 1,
                         kZ + 8);
             std::snprintf(id, sizeof(id), "cc.a%d.vs", i);
-            canvas.text(id, "Hover here, or press D, to reveal. Recommended after finishing the game.", mf.x(x + cw * 0.5f), mf.y(y + 312.0f),
+            canvas.text(id, current_input_mode() == InputMode::Gamepad
+                            ? "Press right on the D-Pad to reveal. Recommended after finishing the game."
+                            : "Hover here, or press D, to reveal. Recommended after finishing the game.", mf.x(x + cw * 0.5f), mf.y(y + 312.0f),
                         mul_alpha(kDim, veil), mf.font(17.0f), text_face_, 400, BLSE_FONT_ITALIC, 1, 1, kZ + 8, mf.dw(cw - 96.0f), 1.1f);
         }
     }
@@ -851,6 +858,10 @@ void CreationUI::draw_folio_footer(UiCanvas& canvas, const CreationView& v, floa
         draw_button(canvas, "cc.auto", "AUTO-SPEND", kInL + 8.0f, kFootY, 168.0f, 44.0f, false, true, a);
         draw_button(canvas, "cc.reset", "RESET", kInL + 188.0f, kFootY, 120.0f, 44.0f, false, true, a);
         draw_button(canvas, "cc.undo", "UNDO", kInL + 320.0f, kFootY, 120.0f, 44.0f, false, !undo_.empty(), a);
+        if (current_input_mode() == InputMode::Gamepad) { // on the buttons' upper edges
+            draw_keycap(canvas, mf, "cc.auto.p", "Y", mf.x(kInL + 176.0f), mf.y(kFootY - 22.0f), 24.0f, a, kZ + 8, caps_face_);
+            draw_keycap(canvas, mf, "cc.reset.p", "X", mf.x(kInL + 308.0f), mf.y(kFootY - 22.0f), 24.0f, a, kZ + 8, caps_face_);
+        }
         if (undo_.empty()) hits_.erase("cc.undo");
     } else if (idx > 0) {
         add_hit("cc.back", {CreationAction::Kind::Step, "", static_cast<int>(st[idx - 1])});
@@ -885,6 +896,11 @@ void CreationUI::draw_bottom_bar(UiCanvas& canvas, const CreationView& v, float 
     else if (step_ == kIdentity) ps = {{"W/S", "History"}, {"A/D", "Gender"}, {"Q/E", "Step"}, {"Esc", "Menu"}};
     else if (step_ == kTraits) ps = {{"W/S", "Select"}, {"A/D", "Spend"}, {"Tab", "Column"}, {"Z", "Undo"}, {"Q/E", "Step"}, {"Esc", "Menu"}};
     else ps = {{"Q/E", "Step"}, {"Esc", "Menu"}};
+    if (current_input_mode() == InputMode::Gamepad) { // B goes a step back here, and Start opens the menu
+        ps.erase(std::remove_if(ps.begin(), ps.end(), [](const P& p) { return std::strcmp(p.k, "Tab") == 0 || std::strcmp(p.k, "Z") == 0; }),
+                 ps.end());
+        for (P& p : ps) if (std::strcmp(p.k, "Esc") == 0) p.k = "Start";
+    }
     float x = 64.0f;
     char id[24];
     for (size_t i = 0; i < ps.size(); ++i) {
@@ -959,7 +975,9 @@ void CreationUI::draw_clan(UiCanvas& canvas, const CreationView& v, float a) {
     canvas.text("cc.c.sub", clan_epithet(v.clan), mf.x(x), mf.y(242.0f), mul_alpha(kCaption, a), mf.font(17.0f), text_face_, 400,
                 BLSE_FONT_ITALIC, 0, 1, kZ + 4);
     left_rule(canvas, mf, "cc.c.r", x, x + 300.0f, 268.0f, a, kZ + 4);
-    const std::string lore = base_text_for(v, v.clan);
+    std::string lore = base_text_for(v, v.clan);
+    // After the questionnaire the game has not opened the page that holds this text.
+    if (lore.empty() && v.catalog) lore = v.catalog->clan_text(v.clan);
     const float lore_h = text_h_ref(canvas, mf, lore, mf.font(19.5f), text_face_, w) * 1.2f;
     const float hr_y = std::clamp(298.0f + lore_h + 28.0f, 440.0f, 632.0f);
     const ClipRect clip{true, mf.x(x), mf.y(286.0f), mf.dw(w), mf.dh(hr_y - 300.0f)};
@@ -1071,24 +1089,63 @@ void CreationUI::draw_identity(UiCanvas& canvas, const CreationView& v, float a)
         canvas.clickable(id, true);
         if (sel) {
             std::snprintf(id, sizeof(id), "cc.h%d.b", static_cast<int>(i));
-            canvas.box(id, mf.x(88.0f), mf.y(y), mf.dw(2.0f), mf.dh(rh), mul_alpha(kGiltHi, a), 0, kZ + 4);
+            canvas.box(id, mf.x(88.0f), mf.y(y), mf.dw(3.0f), mf.dh(rh), mul_alpha(kGiltHi, a), 0, kZ + 4);
+            std::snprintf(id, sizeof(id), "cc.h%d.g", static_cast<int>(i));
+            draw_chrome(canvas, id, chrome::k_gem_equipped, mf.x(348.0f), mf.y(y + rh * 0.5f - 6.0f),
+                        mf.dw(12.0f), mf.dh(12.0f), mul_alpha(0xFFFFFFFFu, a), kZ + 5);
         }
         std::snprintf(id, sizeof(id), "cc.h%d.t", static_cast<int>(i));
-        const ClipRect hclip{true, mf.x(88.0f), mf.y(y), mf.dw(272.0f), mf.dh(rh)};
-        canvas.text(id, hname.c_str(), mf.x(kInL + 4.0f * h), mf.y(y + rh * 0.5f), mul_alpha(sel ? kBone : lerp_color(kMuted, kBone, h), a),
+        const ClipRect hclip{true, mf.x(88.0f), mf.y(y), mf.dw(sel ? 252.0f : 272.0f), mf.dh(rh)};
+        canvas.text(id, hname.c_str(), mf.x(kInL + 4.0f * h), mf.y(y + rh * 0.5f), mul_alpha(sel ? kGiltHi : lerp_color(kMuted, kBone, h), a),
                     mf.font(std::min(18.5f, rh * 0.5f)), text_face_, sel ? 700 : 400, 0, 0, 1, kZ + 5, 0.0f, 1.0f, false, hclip);
         y += step;
     }
     canvas.box("cc.i.vr", mf.x(380.0f), mf.y(320.0f), mf.dw(1.0f), mf.dh(576.0f), mul_alpha(kHair, a), 0, kZ + 3);
     const float x = 404.0f, w = kInR - x;
     const bool none = no_history(v);
-    canvas.text("cc.i.ht", none ? "NO HISTORY" : shout(trim(v.history)).c_str(), mf.x(x), mf.y(366.0f), mul_alpha(kBone, a), mf.font(24.0f),
+    canvas.text("cc.i.ht", none ? "NO HISTORY" : shout(trim(v.history)).c_str(), mf.x(x), mf.y(366.0f), mul_alpha(kBone, a),
+                fit_px(canvas, mf, none ? "NO HISTORY" : shout(trim(v.history)).c_str(), 24.0f, caps_face_, 700, w - (none ? 0.0f : 96.0f)),
                 caps_face_, 700, 0, 0, 1, kZ + 4);
-    left_rule(canvas, mf, "cc.i.r", x, x + 260.0f, 394.0f, a, kZ + 4);
-    const ClipRect clip{true, mf.x(x), mf.y(410.0f), mf.dw(w), mf.dh(480.0f)};
     if (!none) {
-        canvas.text("cc.i.hb", base_text_for(v, v.history).c_str(), mf.x(x), mf.y(414.0f), mul_alpha(kMuted, a), mf.font(19.0f), text_face_, 400, 0, 0, 0,
+        canvas.text("cc.i.hs", "SELECTED", mf.x(kInR), mf.y(366.0f), mul_alpha(kGiltHi, a), mf.font(12.0f),
+                    caps_face_, 700, 0, 2, 1, kZ + 4);
+    }
+    left_rule(canvas, mf, "cc.i.r", x, x + 260.0f, 394.0f, a, kZ + 4);
+    if (!none) {
+        const HistoryDef* hdef = v.catalog ? v.catalog->find_history_by_name(v.history) : nullptr;
+        std::string desc = (hdef && !hdef->description.empty()) ? hdef->description : base_text_for(v, v.history);
+        const bool has_effects = hdef && (!hdef->advantage.empty() || !hdef->penalty.empty());
+        const float desc_h = has_effects ? 236.0f : 476.0f;
+        const ClipRect clip{true, mf.x(x), mf.y(410.0f), mf.dw(w), mf.dh(desc_h)};
+        canvas.text("cc.i.hb", desc.c_str(), mf.x(x), mf.y(414.0f), mul_alpha(kMuted, a), mf.font(18.5f), text_face_, 400, 0, 0, 0,
                     kZ + 4, mf.dw(w), 1.2f, false, clip);
+        if (has_effects) {
+            const float adv_y = 662.0f;
+            const float card_h = 104.0f;
+            const std::string adv_txt = hdef->advantage.empty() ? std::string("None") : hdef->advantage;
+            const std::string pen_txt = hdef->penalty.empty() ? std::string("None") : hdef->penalty;
+
+            // Advantage card (gilt accent)
+            canvas.box("cc.i.ac", mf.x(x), mf.y(adv_y), mf.dw(w), mf.dh(card_h),
+                       mul_alpha(0x140E0AD4u, a), mul_alpha(0xC9A35C36u, a), kZ + 3, mf.dh(3.0f));
+            canvas.box("cc.i.ab", mf.x(x), mf.y(adv_y), mf.dw(3.0f), mf.dh(card_h), mul_alpha(kGiltHi, a), 0, kZ + 4);
+            canvas.text("cc.i.ak", "ADVANTAGE", mf.x(x + 18.0f), mf.y(adv_y + 22.0f), mul_alpha(kGiltHi, a),
+                        mf.font(12.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
+            const ClipRect aclip{true, mf.x(x + 16.0f), mf.y(adv_y + 36.0f), mf.dw(w - 30.0f), mf.dh(card_h - 42.0f)};
+            canvas.text("cc.i.at", adv_txt.c_str(), mf.x(x + 18.0f), mf.y(adv_y + 38.0f), mul_alpha(kBone, a),
+                        mf.font(17.0f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(w - 34.0f), 1.15f, false, aclip);
+
+            // Penalty card (crimson/rose accent)
+            const float pen_y = adv_y + card_h + 14.0f;
+            canvas.box("cc.i.pc", mf.x(x), mf.y(pen_y), mf.dw(w), mf.dh(card_h),
+                       mul_alpha(0x160A0CD4u, a), mul_alpha(0xC0485038u, a), kZ + 3, mf.dh(3.0f));
+            canvas.box("cc.i.pb", mf.x(x), mf.y(pen_y), mf.dw(3.0f), mf.dh(card_h), mul_alpha(kRose, a), 0, kZ + 4);
+            canvas.text("cc.i.pk", "PENALTY", mf.x(x + 18.0f), mf.y(pen_y + 22.0f), mul_alpha(kRose, a),
+                        mf.font(12.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
+            const ClipRect pclip{true, mf.x(x + 16.0f), mf.y(pen_y + 36.0f), mf.dw(w - 30.0f), mf.dh(card_h - 42.0f)};
+            canvas.text("cc.i.pt", pen_txt.c_str(), mf.x(x + 18.0f), mf.y(pen_y + 38.0f), mul_alpha(kBone, a),
+                        mf.font(17.0f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(w - 34.0f), 1.15f, false, pclip);
+        }
     } else {
         canvas.text("cc.i.hb", "A history grants a starting bonus along with a drawback. Choosing one is optional.", mf.x(x), mf.y(414.0f),
                     mul_alpha(kMuted, a), mf.font(19.0f), text_face_, 400, BLSE_FONT_ITALIC, 0, 0, kZ + 4, mf.dw(w), 1.2f);
@@ -1596,6 +1653,9 @@ void CreationUI::draw_begin(UiCanvas& canvas, const CreationView& v, float a) {
     if (skip_intro_)
         draw_chrome(canvas, "cc.skip.g", chrome::k_gem_complete, mf.x(kInL + 3.0f), mf.y(855.0f), mf.dw(14.0f), mf.dh(14.0f), mul_alpha(0xFFFFFFFFu, a),
                     kZ + 5);
+    if (current_input_mode() == InputMode::Gamepad)
+        draw_keycap(canvas, mf, "cc.skip.p", "X", mf.x(kInL + 34.0f + text_w_ref(canvas, mf, "SKIP INTRO", mf.font(13.0f), caps_face_, 700) + 26.0f),
+                    mf.y(862.0f), 26.0f, a, kZ + 5, caps_face_);
     canvas.text("cc.skip.t", "SKIP INTRO", mf.x(kInL + 34.0f), mf.y(862.0f), mul_alpha(lerp_color(kMuted, kBone, hs), a), mf.font(13.0f),
                 caps_face_, 700, 0, 0, 1, kZ + 4);
 
@@ -1616,15 +1676,32 @@ void CreationUI::draw_begin(UiCanvas& canvas, const CreationView& v, float a) {
         canvas.text(id, num, mf.x(vx), mf.y(fy), mul_alpha(val >= 4 ? kGiltHi : val == 0 ? kDim : kBone, a), mf.font(19.0f), text_face_, 700, 0, 2, 1,
                     kZ + 4);
     }
-    canvas.box("cc.b.fhr", mf.x(556.0f), mf.y(704.0f), mf.dw(kInR - 556.0f), mf.dh(1.0f), mul_alpha(kHair, a), 0, kZ + 3);
-    canvas.text("cc.b.hk", "HISTORY", mf.x(556.0f), mf.y(736.0f), mul_alpha(kCaption, a), mf.font(13.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
+    canvas.box("cc.b.fhr", mf.x(556.0f), mf.y(700.0f), mf.dw(kInR - 556.0f), mf.dh(1.0f), mul_alpha(kHair, a), 0, kZ + 3);
+    canvas.text("cc.b.hk", "HISTORY", mf.x(556.0f), mf.y(724.0f), mul_alpha(kCaption, a), mf.font(13.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
     const bool none = no_history(v);
-    canvas.text("cc.b.hv", none ? "None" : trim(v.history).c_str(), mf.x(556.0f), mf.y(770.0f), mul_alpha(none ? kDim : kBone, a),
-                mf.font(19.0f), text_face_, 400, none ? BLSE_FONT_ITALIC : 0, 0, 1, kZ + 4);
-    canvas.text("cc.b.ck", "CLAN", mf.x(556.0f), mf.y(812.0f), mul_alpha(kCaption, a), mf.font(13.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
-    const std::string csect = clan_sect_line(v.clan);
-    canvas.text("cc.b.cv", csect.c_str(), mf.x(556.0f), mf.y(846.0f), mul_alpha(kMuted, a), mf.font(18.0f), text_face_, 400, BLSE_FONT_ITALIC, 0,
-                1, kZ + 4);
+    const HistoryDef* hdef = (!none && v.catalog) ? v.catalog->find_history_by_name(v.history) : nullptr;
+    canvas.text("cc.b.hv", none ? "None" : trim(v.history).c_str(), mf.x(556.0f), mf.y(752.0f), mul_alpha(none ? kDim : kBone, a),
+                mf.font(19.0f), text_face_, none ? 400 : 700, none ? BLSE_FONT_ITALIC : 0, 0, 1, kZ + 4);
+    if (hdef && (!hdef->advantage.empty() || !hdef->penalty.empty())) {
+        const float hw = kInR - 556.0f;
+        if (!hdef->advantage.empty()) {
+            const std::string adv_line = "+ " + hdef->advantage;
+            const ClipRect ha_clip{true, mf.x(554.0f), mf.y(768.0f), mf.dw(hw + 4.0f), mf.dh(48.0f)};
+            canvas.text("cc.b.ha", adv_line.c_str(), mf.x(556.0f), mf.y(770.0f), mul_alpha(kGiltHi, a),
+                        mf.font(15.5f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(hw), 1.10f, false, ha_clip);
+        }
+        if (!hdef->penalty.empty()) {
+            const std::string pen_line = "\xE2\x88\x92 " + hdef->penalty;
+            const ClipRect hp_clip{true, mf.x(554.0f), mf.y(820.0f), mf.dw(hw + 4.0f), mf.dh(48.0f)};
+            canvas.text("cc.b.hp", pen_line.c_str(), mf.x(556.0f), mf.y(822.0f), mul_alpha(kRose, a),
+                        mf.font(15.5f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(hw), 1.10f, false, hp_clip);
+        }
+    } else {
+        canvas.text("cc.b.ck", "CLAN", mf.x(556.0f), mf.y(804.0f), mul_alpha(kCaption, a), mf.font(13.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
+        const std::string csect = clan_sect_line(v.clan);
+        canvas.text("cc.b.cv", csect.c_str(), mf.x(556.0f), mf.y(838.0f), mul_alpha(kMuted, a), mf.font(18.0f), text_face_, 400, BLSE_FONT_ITALIC, 0,
+                    1, kZ + 4);
+    }
 }
 
 // ---- input
@@ -1732,13 +1809,22 @@ CreationAction CreationUI::on_key(const char* keyc) {
         }
     }
     if (last_mode_ == CreationView::Mode::Wizard) {
-        // The origin cards: A/D look at one (lifting the spoiler veil); the number keys choose (the game's own).
-        const int n = std::min(3, static_cast<int>(last_view_.answers.size()));
-        if (last_view_.question_number > 0 || n == 0) return {};
-        const bool l = k == "a" || k == "leftarrow", r = k == "d" || k == "rightarrow";
-        if (!l && !r) return {};
-        origin_focus_ = origin_focus_ < 0 ? (r ? 0 : n - 1) : std::clamp(origin_focus_ + (r ? 1 : -1), 0, n - 1);
-        hovered_ = "cc.a" + std::to_string(origin_focus_);
+        // Origin cards (A/D or W/S) and Questionnaire / Confirm answers (W/S + Enter/E/Space).
+        const int n = std::min(last_view_.question_number == 0 ? 3 : 4, static_cast<int>(last_view_.answers.size()));
+        if (n <= 0) return {};
+        const bool prev = (k == "a" || k == "leftarrow" || k == "w" || k == "uparrow");
+        const bool next = (k == "d" || k == "rightarrow" || k == "s" || k == "downarrow");
+        if (prev || next) {
+            if (origin_focus_ < 0) origin_focus_ = next ? 0 : (n - 1);
+            else origin_focus_ = (origin_focus_ + (next ? 1 : n - 1)) % n;
+            hovered_ = "cc.a" + std::to_string(origin_focus_);
+            return {};
+        }
+        if (k == "enter" || k == "return" || k == "space" || k == "e") {
+            if (origin_focus_ >= 0 && origin_focus_ < n) return {CreationAction::Kind::Answer, "", origin_focus_ + 1};
+            origin_focus_ = 0; // nothing looked at yet: never answers by accident
+            hovered_ = "cc.a0";
+        }
         return {};
     }
     if (last_mode_ != CreationView::Mode::Sheet || last_view_.acc_open) return {};
@@ -1795,9 +1881,23 @@ CreationAction CreationUI::on_key(const char* keyc) {
             return {CreationAction::Kind::Info, focus_stat_, 0};
         }
         if ((left || right) && !focus_stat_.empty()) return trait_step(focus_stat_, right ? 1 : -1);
+        if ((k == "enter" || k == "return" || k == "space") && !focus_stat_.empty()) return trait_step(focus_stat_, +1);
+        if ((k == "r" || k == "x") && !focus_stat_.empty()) return trait_step(focus_stat_, -1);
+        if (k == "f") {
+            undo_.clear();
+            return {CreationAction::Kind::AutoSpend, "", 0};
+        }
         if (k == "z") {
             hits_["cc.undo"] = {CreationAction::Kind::None, "undo", 0};
             return on_hud_click("cc.undo");
+        }
+    } else if (step_ == kBegin) {
+        if (k == "enter" || k == "return" || k == "space") {
+            return {CreationAction::Kind::Accept, "", 0};
+        }
+        if (k == "r" || k == "x" || k == "f") {
+            skip_intro_ = !skip_intro_;
+            return {CreationAction::Kind::SkipIntro, "", 0};
         }
     }
     return {};

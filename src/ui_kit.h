@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <unordered_map>
 
@@ -135,6 +136,16 @@ void draw_keycap(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, cons
 
 // Custom per-clan wax seal sprite path (intact or cracked/broken), falling back to generic Ankh.
 const char* clan_seal_path(const char* clan_name, bool broken = false);
+
+// Active input device mode for dynamic button hints (switches automatically between keyboard/mouse and controller).
+enum class InputMode { KeyboardMouse, Gamepad };
+void set_input_mode(InputMode mode);
+InputMode current_input_mode();
+// Translates keyboard prompt labels ("E", "Esc", "R", "F", "Tab", "Q / E", "W / S", ...) to Xbox/XInput labels
+// ("A", "B", "X", "Y", "Back", "LB / RB", "D-Pad", ...) when InputMode::Gamepad is active.
+const char* display_key_hint(const char* key);
+// The lines a text takes, broken between words (or between two Chinese characters); fits(line): whether it is short enough.
+std::vector<std::string> wrap_lines(const std::string& text, const std::function<bool(const std::string&)>& fits);
 
 } // namespace giltui
 

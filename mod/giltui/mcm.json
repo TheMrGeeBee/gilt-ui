@@ -30,8 +30,8 @@
         },
         {
           "type": "toggle", "section": "HUD", "key": "hide_use_icons",
-          "label": "Hide Interact Icons", "default": "1",
-          "description": "Hides the vanilla circular interact icons at the bottom of the screen (doors, radios, chests, computers, etc.)."
+          "label": "Hide Vanilla Context Icons", "default": "1",
+          "description": "Hides all original bottom-screen context icons (doors, talking to NPCs, pickups, containers, terminals, stealth kills, grabbable props, and carried objects). Turn off to restore all of them."
         },
         {
           "type": "toggle", "section": "HUD", "key": "hide_status_notices",
@@ -82,7 +82,11 @@
           "label": "Character Creation UI", "default": "1",
           "description": "Overhauls the New Game questionnaire and character creation folio."
         },
-
+        {
+          "type": "slider", "section": "Menu", "key": "pointer_size",
+          "label": "Mouse Pointer Size", "min": 0.75, "max": 3.00, "step": 0.25, "decimals": 2, "suffix": "x", "default": "1.00",
+          "description": "Size of GiltUI's mouse pointer in menus and conversations. 1.00x is the size of your Windows pointer."
+        },
         { "type": "header", "label": "Front-End & Blur", "column": 1 },
         {
           "type": "toggle", "section": "FrontEnd", "key": "enabled",
@@ -98,6 +102,61 @@
           "type": "slider", "section": "FrontEnd", "key": "blur_strength",
           "label": "World Blur Strength", "min": 0.00, "max": 1.00, "step": 0.05, "decimals": 2, "default": "0.35",
           "description": "Controls how strongly the live 3D world blurs behind the Pause Menu, Tween Menu, Inventory, Character Sheet, and Journal (0.00 = off, 1.00 = heavy)."
+        }
+      ]
+    },
+    {
+      "name": "Bars",
+      "controls": [
+        { "type": "header", "label": "Style", "column": 0 },
+        {
+          "type": "choice", "section": "Bars", "key": "style",
+          "label": "Bar Style", "default": "vials",
+          "choices": ["vials", "modern", "blade", "line", "pointed", "gilded", "sword", "thorns", "stained_glass"],
+          "labels": ["Glass Vials", "Modern", "Blade", "Line", "Pointed", "Gilded Points", "Sword", "Thorns", "Stained Glass"],
+          "description": "The look of the health, blood, feeding and progress bars."
+        },
+        {
+          "type": "slider", "section": "Bars", "key": "thickness",
+          "label": "Bar Thickness", "min": 0.50, "max": 2.00, "step": 0.05, "decimals": 2, "suffix": "x", "default": "1.00",
+          "description": "How thick all bars are."
+        },
+        { "type": "header", "label": "Length", "column": 0 },
+        {
+          "type": "slider", "section": "Bars", "key": "health_length",
+          "label": "Health Bar", "min": 0.50, "max": 2.00, "step": 0.05, "decimals": 2, "suffix": "x", "default": "1.00",
+          "description": "How long the health bar is."
+        },
+        {
+          "type": "slider", "section": "Bars", "key": "blood_length",
+          "label": "Blood Bar", "min": 0.50, "max": 2.00, "step": 0.05, "decimals": 2, "suffix": "x", "default": "1.00",
+          "description": "How long the blood bar is."
+        },
+        {
+          "type": "slider", "section": "Bars", "key": "other_length",
+          "label": "Feeding & Progress Bars", "min": 0.50, "max": 2.00, "step": 0.05, "decimals": 2, "suffix": "x", "default": "1.00",
+          "description": "How long the feeding bar and the progress bar (lockpicking and the like) are."
+        },
+        { "type": "header", "label": "Color", "column": 1 },
+        {
+          "type": "color", "section": "Bars", "key": "health_color",
+          "label": "Health", "default": "294F88",
+          "description": "The color of the health bar. It still turns red when you have little health left."
+        },
+        {
+          "type": "color", "section": "Bars", "key": "blood_color",
+          "label": "Blood", "default": "7E1822",
+          "description": "The color of the blood bar."
+        },
+        {
+          "type": "color", "section": "Bars", "key": "feeding_color",
+          "label": "Feeding", "default": "7E1822",
+          "description": "The color of the feeding bar."
+        },
+        {
+          "type": "color", "section": "Bars", "key": "progress_color",
+          "label": "Progress", "default": "A88242",
+          "description": "The color of the progress bar (lockpicking and the like). It turns red when you fail."
         }
       ]
     },
@@ -136,8 +195,8 @@
         },
         {
           "type": "toggle", "section": "HUD", "key": "crosshair_third_person",
-          "label": "Show in Third Person", "default": "0",
-          "description": "Also shows the crosshair while you see your character from outside. The game itself has none there, because the middle of the screen is not where your character aims."
+          "label": "Show Center Dot in Third Person", "default": "0",
+          "description": "Also shows the center dot in third person without a ranged weapon. Weapons that aim already get a true-aim reticle in third person automatically when Show Crosshair is on."
         },
 
         { "type": "header", "label": "Crosshair Visibility", "column": 1 },
@@ -170,7 +229,7 @@
         {
           "type": "toggle", "section": "HUD", "key": "pickup_show_interact",
           "label": "Show World Interactables", "default": "0",
-          "description": "Shows action-only prompts (e.g. [E] Open, [E] Read, [E] Lockpick, [E] Use) for non-item world interactables such as doors, notes, computers, telephones, and switches."
+          "description": "Shows GiltUI action prompts ([E] Open, [E] Read, [E] Lockpick, [E] Use) for doors, notes, terminals, switches, and locks. Talkable NPCs show their name, containers use QuickLoot, and stealth kills show Execute."
         },
         {
           "type": "toggle", "section": "HUD", "key": "pickup_show_grab",

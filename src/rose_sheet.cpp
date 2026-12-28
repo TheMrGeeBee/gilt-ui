@@ -252,6 +252,9 @@ bool RoseSheet::point_at(const MenuSnapshot& snap, float x, float y) {
     } else if (r < 474.0f) {
         hit = {Kind::Ability, kAbilRing[std::clamp(static_cast<int>(a / 30.0f), 0, 11)]};
         found = true;
+    } else if (x >= kLeft - 18.0f && x < kLeft + kColumn + 6.0f && y >= 246.0f && y < 312.0f) {
+        hit = {Kind::History, 0};
+        found = true;
     } else if (x < kLeft + kColumn + 6.0f && y > 780.0f && y < 890.0f) {
         hit = {Kind::Humanity, 0};
         found = true;
@@ -303,7 +306,8 @@ bool RoseSheet::move(const MenuSnapshot& snap, char key) {
                     if (with) { sel_ = {Kind::Ability, b}; break; }
                 }
                 break;
-            case Kind::Humanity: sel_ = nd > 0 ? Selection{Kind::Discipline, discs.front()} : Selection{}; break;
+            case Kind::Discipline: sel_ = {Kind::History, 0}; break;
+            case Kind::Humanity: sel_ = nd > 0 ? Selection{Kind::Discipline, discs.front()} : Selection{Kind::History, 0}; break;
             case Kind::Masquerade: sel_ = {Kind::Humanity, 0}; break;
             default: break;
         }
@@ -316,6 +320,7 @@ bool RoseSheet::move(const MenuSnapshot& snap, char key) {
             case Kind::Attribute:
                 sel_ = sel_.index == kStamina ? Selection{} : Selection{Kind::Attribute, kStamina};
                 break;
+            case Kind::History: sel_ = nd > 0 ? Selection{Kind::Discipline, discs.front()} : Selection{Kind::Humanity, 0}; break;
             case Kind::Discipline: sel_ = {Kind::Humanity, 0}; break;
             case Kind::Humanity: sel_ = {Kind::Masquerade, 0}; break;
             default: break;
@@ -359,7 +364,7 @@ void RoseSheet::draw(UiCanvas& canvas, const Page& page, float alpha, float dt) 
     // What is meant lights up from the inside out: attribute, ability, feat.
     auto lights = [&](int step) { return ease((focus_anim_ - 0.17f * static_cast<float>(step)) / 0.66f); };
     auto towards = [&](float& v, float to, float per_second) { v = page.still ? to : v + (to - v) * std::min(1.0f, dt * per_second); };
-    towards(rose_level_, sel_.kind == Kind::Discipline || sel_.kind == Kind::Masquerade ? 0.74f : 1.0f, 9.0f);
+    towards(rose_level_, sel_.kind == Kind::Discipline || sel_.kind == Kind::Masquerade || sel_.kind == Kind::History ? 0.74f : 1.0f, 9.0f);
     towards(swell_, sel_.kind == Kind::Humanity ? 1.0f : 0.0f, 5.0f);
 
     // Humanity is the light behind the glass: its colour and strength. It flickers a little.
@@ -557,6 +562,22 @@ void RoseSheet::draw(UiCanvas& canvas, const Page& page, float alpha, float dt) 
         pen.text("ms.rs.xpt", "experience to spend", lx + pen.width(buf, 25.0f, false, true) + 8.0f, 230.0f, 21.0f, kCaption, false, 11);
     }
 
+    // Chosen character history (hover/click to inspect description, advantage & penalty)
+    {
+        const HistoryDef* hdef = page.catalog ? page.catalog->find_history_by_id(page.history_id) : nullptr;
+        const bool hsel = (sel_.kind == Kind::History);
+        if (hsel) {
+            const uint32_t gilt = mul_alpha(0xF2D898E0u, alpha * lights(0));
+            const float bar_w = std::max(1.0f, std::round(2.0f * mf.fit)) / mf.w;
+            canvas.box("ms.rs.hb1", mf.x(lx - 16.0f), mf.y(254.0f), bar_w, mf.dh(25.0f), 0xF2D89800u, 0, pen.z + 11, 0.0f, gilt, BLSE_GRADIENT_VERTICAL);
+            canvas.box("ms.rs.hb2", mf.x(lx - 16.0f), mf.y(279.0f), bar_w, mf.dh(25.0f), gilt, 0, pen.z + 11, 0.0f, 0xF2D89800u, BLSE_GRADIENT_VERTICAL);
+        }
+        caps.text("ms.rs.hh", "HISTORY", lx, 268.0f, 12.5f, hsel ? kLitText : kEyebrow, true, 11);
+        const char* hname = (hdef && !hdef->name.empty()) ? hdef->name.c_str() : "None";
+        pen.text("ms.rs.hv", hname, lx, 294.0f, pen.fit(hname, 20.0f, kColumn, false, hdef != nullptr, hdef == nullptr),
+                 hdef ? (hsel ? kLitText : kBoneText) : kDimText, false, 11, 0, hdef != nullptr, hdef == nullptr);
+    }
+
     const std::vector<int> discs = shown_disciplines(S);
     const LancetRow row = lancet_row(discs.size());
     if (!discs.empty()) {
@@ -656,7 +677,7 @@ void RoseSheet::draw(UiCanvas& canvas, const Page& page, float alpha, float dt) 
         constexpr float x = kRight, w = kColumn;
         const Pen side{canvas, mf, page.font_display, page.font_text, alpha * ease(focus_anim_ * 1.4f), pen.z};
         const Pen side_caps{canvas, mf, page.font_caps, page.font_text, side.alpha, pen.z};
-        std::string kind, title, body;
+        std::string kind, title, body, hist_adv, hist_pen;
         int value = -1, gem = 3; // its glass: 0 physical, 1 social, 2 mental, 3 disciplines
         int feats[4], nf = 0;
         switch (sel_.kind) {
@@ -665,6 +686,20 @@ void RoseSheet::draw(UiCanvas& canvas, const Page& page, float alpha, float dt) 
                 title = page.clan;
                 if (page.catalog) body = page.catalog->clan_text(page.clan);
                 break;
+            case Kind::History: {
+                kind = "Character history";
+                const HistoryDef* hdef = page.catalog ? page.catalog->find_history_by_id(page.history_id) : nullptr;
+                if (hdef) {
+                    title = hdef->name;
+                    body = hdef->description;
+                    hist_adv = hdef->advantage;
+                    hist_pen = hdef->penalty;
+                } else {
+                    title = "No History";
+                    body = "You began your unlife with your clan's default traits, without a special history.";
+                }
+                break;
+            }
             case Kind::Humanity:
                 kind = "The light behind the glass";
                 title = "Humanity";
@@ -735,8 +770,10 @@ void RoseSheet::draw(UiCanvas& canvas, const Page& page, float alpha, float dt) 
             y = 254.0f;
         }
         if (!body.empty()) {
-            // The text in the largest size that leaves room for the feats and the keys.
-            const float room = 962.0f - y - (nf > 0 ? 80.0f + 74.0f * static_cast<float>(nf) : 0.0f);
+            // The text in the largest size that leaves room for the feats / history effects and the keys.
+            const bool show_hist_fx = (sel_.kind == Kind::History) && (!hist_adv.empty() || !hist_pen.empty());
+            const float reserve_below = nf > 0 ? (80.0f + 74.0f * static_cast<float>(nf)) : (show_hist_fx ? 276.0f : 0.0f);
+            const float room = 962.0f - y - reserve_below;
             float size = 23.0f, h_ref = 0.0f;
             constexpr float kSpacing = 1.04f;
             for (;; size -= 1.0f) {
@@ -750,6 +787,26 @@ void RoseSheet::draw(UiCanvas& canvas, const Page& page, float alpha, float dt) 
             canvas.text("ms.rs.db", body.c_str(), mf.x(x), mf.y(y), mul_alpha(kBodyText, side.alpha), mf.font(size), page.font_text, 400, 0, 0, 0,
                         side.z + 11, mf.dw(w), kSpacing, false, clip);
             y += std::min(h_ref, room);
+        }
+        if (sel_.kind == Kind::History && (!hist_adv.empty() || !hist_pen.empty())) {
+            y += 18.0f;
+            if (!hist_adv.empty()) {
+                canvas.box("ms.rs.ha_r", mf.x(x), mf.line_y(y), mf.dw(w), mf.line_h(), mul_alpha(0xD6AE6490u, side.alpha), 0,
+                           side.z + 11, 0.0f, mul_alpha(0xD6AE6400u, side.alpha), BLSE_GRADIENT_HORIZONTAL);
+                side_caps.text("ms.rs.ha_h", "ADVANTAGE", x, y + 26.0f, 12.5f, kGiltText, true, 11);
+                const ClipRect aclip{true, mf.x(x - 2.0f), mf.y(y + 36.0f), mf.dw(w + 4.0f), mf.dh(96.0f)};
+                canvas.text("ms.rs.ha_t", hist_adv.c_str(), mf.x(x), mf.y(y + 38.0f), mul_alpha(kBoneText, side.alpha), mf.font(18.5f),
+                            page.font_text, 400, 0, 0, 0, side.z + 11, mf.dw(w), 1.15f, false, aclip);
+                y += 136.0f;
+            }
+            if (!hist_pen.empty()) {
+                canvas.box("ms.rs.hp_r", mf.x(x), mf.line_y(y), mf.dw(w), mf.line_h(), mul_alpha(0xD0504C90u, side.alpha), 0,
+                           side.z + 11, 0.0f, mul_alpha(0xD0504C00u, side.alpha), BLSE_GRADIENT_HORIZONTAL);
+                side_caps.text("ms.rs.hp_h", "PENALTY", x, y + 26.0f, 12.5f, kRedText, true, 11);
+                const ClipRect pclip{true, mf.x(x - 2.0f), mf.y(y + 36.0f), mf.dw(w + 4.0f), mf.dh(96.0f)};
+                canvas.text("ms.rs.hp_t", hist_pen.c_str(), mf.x(x), mf.y(y + 38.0f), mul_alpha(kBoneText, side.alpha), mf.font(18.5f),
+                            page.font_text, 400, 0, 0, 0, side.z + 11, mf.dw(w), 1.15f, false, pclip);
+            }
         }
         if (nf > 0) {
             y += 14.0f;
@@ -778,7 +835,7 @@ void RoseSheet::draw(UiCanvas& canvas, const Page& page, float alpha, float dt) 
         };
         rule("ms.rs.r5", kRight, 994.0f, 0xD6AE6460u, true);
         float px = kRight + kColumn - prompt_w("Alt", "Hold for a list") - 30.0f - prompt_w("Tab", page.tab_does);
-        px = draw_key_prompt(canvas, mf, "ms.rs.k0", nullptr, "Alt", "Hold for a list", px, mf.y(1023.0f), alpha * 0.85f, true, false, page.font_text, pen.z + 11);
+        px = draw_key_prompt(canvas, mf, "ms.rs.k0", nullptr, current_input_mode() == InputMode::Gamepad ? "Y" : "Alt", "Hold for a list", px, mf.y(1023.0f), alpha * 0.85f, true, false, page.font_text, pen.z + 11);
         draw_key_prompt(canvas, mf, "ms.rs.k1", nullptr, "Tab", page.tab_does, px, mf.y(1023.0f), alpha * 0.85f, true, false, page.font_text, pen.z + 11);
     }
 

@@ -15,6 +15,8 @@
 
 namespace giltui {
 
+struct MenuFrame;
+
 enum class McmKind {
     Header,
     Toggle,
@@ -22,6 +24,7 @@ enum class McmKind {
     Choice,
     Action,
     Hotkey,
+    Color, // RRGGBB, with a "#" in front if its default has one
 };
 
 struct McmControl {
@@ -33,6 +36,7 @@ struct McmControl {
     std::string description;
     std::string value;
     std::string default_value;
+    bool has_reset = false; // default_value is the schema's "reset": the mod says itself what Defaults brings back
     float min_val = 0.0f;
     float max_val = 1.0f;
     float step = 0.1f;
@@ -116,9 +120,15 @@ public:
     }
 
     void set_apply_callback(ApplyCallback cb) { on_apply_ = std::move(cb); }
+    // The four bars drawn under the settings of GiltUI's "Bars" page (left end, first row's middle, from row to row; screen fractions).
+    using BarPreview = std::function<void(UiCanvas&, float x, float cy, float step, float alpha, int z)>;
+    void set_bar_preview(BarPreview cb) { bar_preview_ = std::move(cb); }
 
     void open(const std::wstring& loader_dir, const std::vector<McmMod>* dynamic_mods = nullptr);
     void open_with_mods(std::vector<McmMod> mods); // for offline tests / custom sources
+    // A mod sent its pages again (or for the first time) while the menu is open. They are shown from the next draw on:
+    // a mod may send them while its own changed setting is still being applied.
+    void update_mod(McmMod mod);
     bool select_mod_and_page(const char* mod_id, const char* page_name = nullptr);
     void close();
     bool is_open() const { return open_; }
@@ -137,6 +147,8 @@ public:
     const std::vector<McmMod>& mods() const { return mods_; }
     int selected_mod() const { return selected_mod_; }
     int selected_page() const { return selected_page_; }
+    int focused_mod() const { return focused_mod_; }
+    int focused_ctrl() const { return hovered_ctrl_; }
     bool is_capturing_hotkey() const { return capturing_ctrl_ >= 0; }
 
 private:
@@ -148,18 +160,31 @@ private:
     };
 
     void rebuild_page_layout();
+    void take_updated_mods();
+    void keep_first_defaults(McmMod& mod, bool only_remember);
     void apply_control(McmMod& mod, McmControl& ctrl, bool is_action);
     void reset_current_page_defaults();
+    McmControl* picked_control();
+    void open_picker(int ctrl_index);
+    void close_picker(bool keep);
+    void pick(float h, float s, float v);      // in the picker's own terms
+    void pick_value(const std::string& value); // a colour code
+    void pick_at(float norm_x, float norm_y);
+    void draw_picker(UiCanvas& canvas, const MenuFrame& mf, float a, float dt, float mouse_x, float mouse_y, bool mouse1_down);
+    bool picker_key(const char* key);
     void update_slider_from_norm_x(int ctrl_index, float norm_x, const UiViewport& vp, bool commit);
     float step_hot(const char* key, bool hot_now, float dt);
 
     const char* text_face_ = "GiltUI Text";
     const char* caps_face_ = "GiltUI Caps";
     ApplyCallback on_apply_;
+    BarPreview bar_preview_;
 
     bool open_ = false;
     float appear_ = 0.0f;
     std::vector<McmMod> mods_;
+    std::vector<McmMod> updated_mods_; // update_mod: not shown yet
+    std::unordered_map<std::string, std::string> first_defaults_; // mod, section, key, kind -> the default first seen since opening
     int selected_mod_ = -1;
     int selected_page_ = 0;
     float side_scroll_ = 0.0f;
@@ -168,9 +193,18 @@ private:
     float content_max_scroll_ = 0.0f;
     std::vector<LayoutItem> layout_;
     std::string hovered_id_;
+    int focused_mod_ = 0;
+    bool key_focus_ = false; // moved with keys or a controller last
     int hovered_ctrl_ = -1;
     int dragging_ctrl_ = -1;
     int capturing_ctrl_ = -1;
+    // The colour picker: its control (-1: closed), the colour as hue, saturation and brightness (0..1), what is dragged.
+    int pick_ctrl_ = -1;
+    float pick_h_ = 0.0f, pick_s_ = 0.0f, pick_v_ = 0.0f;
+    enum class PickDrag { None, Field, Hue } pick_drag_ = PickDrag::None;
+    std::string pick_before_, pick_typed_;
+    bool pick_changed_ = false;   // not applied yet
+    float pick_wait_ = 0.0f;      // while dragging the colour is applied ten times a second
     float capture_pulse_ = 0.0f;
     float last_drag_val_ = 0.0f;
     UiViewport last_vp_;

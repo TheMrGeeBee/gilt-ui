@@ -837,6 +837,7 @@ std::string mcm_python_literal(const std::string& value, McmKind kind, int decim
     if (kind == McmKind::Toggle) {
         return parse_bool_val(value) ? "1" : "0";
     }
+    if (kind == McmKind::Color) return "'" + py_escape_single(value) + "'"; // "123456" is a colour, not a number
     if (kind == McmKind::Slider) {
         float num = 0.0f;
         bool is_f = false;
@@ -1004,6 +1005,7 @@ bool mcm_parse_schema_json(const std::string& json_text, const std::string& ini_
                 else if (ty == "choice" || ty == "dropdown" || ty == "enum") c.kind = McmKind::Choice;
                 else if (ty == "action" || ty == "button") c.kind = McmKind::Action;
                 else if (ty == "hotkey" || ty == "keybind" || ty == "key") c.kind = McmKind::Hotkey;
+                else if (ty == "color" || ty == "colour") c.kind = McmKind::Color;
                 else c.kind = McmKind::Toggle;
 
                 c.column = cj.int_or("column", -1);
@@ -1011,8 +1013,10 @@ bool mcm_parse_schema_json(const std::string& json_text, const std::string& ini_
                 c.key = cj.str_or("key");
                 c.label = cj.str_or("label", mcm_humanize_key(c.key));
                 c.description = cj.str_or("description");
-                c.default_value = cj.str_or("default", c.kind == McmKind::Toggle ? "1" : "0");
+                c.default_value = cj.str_or("default", c.kind == McmKind::Toggle ? "1" : (c.kind == McmKind::Color ? "FFFFFF" : "0"));
                 c.value = c.default_value;
+                c.has_reset = cj.get("reset") != nullptr;
+                c.default_value = cj.str_or("reset", c.default_value); // for a page whose "default" is the current value
                 c.min_val = cj.float_or("min", 0.0f);
                 c.max_val = cj.float_or("max", 1.0f);
                 if (c.max_val < c.min_val) std::swap(c.min_val, c.max_val);
@@ -1523,6 +1527,20 @@ static void add_found_languages(const std::wstring& mods_dir, const std::unorder
     FindClose(h);
 }
 
+// The values of a registered mod as they are saved now.
+static void read_saved_values(McmMod& mod) {
+    std::string ini_text;
+    if (mod.ini_path.empty() || !read_text_file(mod.ini_path, ini_text)) return;
+    for (auto& pg : mod.pages) {
+        for (auto& c : pg.controls) {
+            if (c.kind == McmKind::Header || c.kind == McmKind::Action) continue;
+            std::string sv;
+            if (mcm_read_ini_value(ini_text, c.section, c.key, sv)) c.value = sv;
+        }
+    }
+    if (is_python_overrides(mod.ini_path)) mcm_read_python_overrides(mod, ini_text);
+}
+
 std::vector<McmMod> mcm_scan_loader_dir(const std::wstring& loader_dir,
                                         const std::vector<McmMod>* dynamic_mods) {
     std::vector<McmMod> mods;
@@ -1868,18 +1886,7 @@ std::vector<McmMod> mcm_scan_loader_dir(const std::wstring& loader_dir,
         for (const auto& dm : *dynamic_mods) {
             McmMod copy = dm;
             if (copy.ini_path.empty()) copy.ini_path = py_ovr_path;
-            // Refresh live values from its INI on disk
-            std::string ini_text;
-            if (!copy.ini_path.empty() && read_text_file(copy.ini_path, ini_text)) {
-                for (auto& pg : copy.pages) {
-                    for (auto& c : pg.controls) {
-                        if (c.kind == McmKind::Header || c.kind == McmKind::Action) continue;
-                        std::string sv;
-                        if (mcm_read_ini_value(ini_text, c.section, c.key, sv)) c.value = sv;
-                    }
-                }
-                if (copy.ini_path == py_ovr_path) mcm_read_python_overrides(copy, ini_text);
-            }
+            read_saved_values(copy);
             bool replaced = false;
             for (auto& existing : mods) {
                 if (ieq(existing.id, copy.id)) {
@@ -1915,16 +1922,21 @@ void McmScreen::open(const std::wstring& loader_dir, const std::vector<McmMod>* 
 
 void McmScreen::open_with_mods(std::vector<McmMod> mods) {
     mods_ = std::move(mods);
+    updated_mods_.clear();
+    first_defaults_.clear();
+    for (auto& mod : mods_) keep_first_defaults(mod, true);
     open_ = true;
     appear_ = 0.0f;
     selected_mod_ = -1;
     selected_page_ = 0;
+    key_focus_ = current_input_mode() == InputMode::Gamepad;
     side_scroll_ = 0.0f;
     content_scroll_ = 0.0f;
     hovered_id_.clear();
     hovered_ctrl_ = -1;
     dragging_ctrl_ = -1;
     capturing_ctrl_ = -1;
+    pick_ctrl_ = -1;
     capture_pulse_ = 0.0f;
     status_msg_.clear();
     status_timer_ = 0.0f;
@@ -1955,8 +1967,72 @@ bool McmScreen::select_mod_and_page(const char* mod_id, const char* page_name) {
     return false;
 }
 
+void McmScreen::update_mod(McmMod mod) {
+    if (!open_ || mod.id.empty()) return; // closed: opening reads everything anew
+    keep_first_defaults(mod, true); // now: the next one may take its place before it is drawn
+    for (auto& waiting : updated_mods_) {
+        if (ieq(waiting.id, mod.id)) {
+            waiting = std::move(mod);
+            return;
+        }
+    }
+    updated_mods_.push_back(std::move(mod));
+}
+
+// A mod may send its current values as the defaults. The Defaults button goes back to the first ones seen since the
+// menu opened, also when a list did not offer them for a while. A "reset" of the mod's own always counts.
+void McmScreen::keep_first_defaults(McmMod& mod, bool only_remember) {
+    for (auto& page : mod.pages) {
+        for (auto& c : page.controls) {
+            if (c.key.empty() || c.kind == McmKind::Header || c.kind == McmKind::Action) continue;
+            const std::string name = to_lower(mod.id + '\n' + c.section + '\n' + c.key + '\n' + c.ini_file + '\n' + wide_to_utf8(c.ini_path) + '\n') +
+                                     std::to_string(static_cast<int>(c.kind));
+            std::string& first = first_defaults_.emplace(name, c.default_value).first->second;
+            if (c.has_reset) first = c.default_value; // said by the mod: that counts, now and later
+            if (only_remember || c.has_reset) continue;
+            // Empty: Defaults leaves the setting alone, whatever the list offers.
+            const bool offered = first.empty() || c.kind != McmKind::Choice || std::any_of(c.choices.begin(), c.choices.end(),
+                [&](const std::string& choice) { return ieq(choice, first); });
+            if (offered) c.default_value = first;
+        }
+    }
+}
+
+void McmScreen::take_updated_mods() {
+    // Not under a slider being dragged, a key being chosen, or a color being picked: those hold a control of the old pages.
+    if (updated_mods_.empty() || dragging_ctrl_ >= 0 || capturing_ctrl_ >= 0 || pick_ctrl_ >= 0) return;
+    for (auto& mod : updated_mods_) {
+        read_saved_values(mod);
+        keep_first_defaults(mod, false);
+        const auto old = std::find_if(mods_.begin(), mods_.end(), [&](const McmMod& m) { return ieq(m.id, mod.id); });
+        if (old == mods_.end()) {
+            mods_.push_back(std::move(mod)); // at the end: the others keep their places while the menu is open
+            continue;
+        }
+        const bool shown = old - mods_.begin() == selected_mod_;
+        const size_t page = static_cast<size_t>(std::max(0, selected_page_));
+        const std::string page_name = shown && page < old->pages.size() ? old->pages[page].name : std::string();
+        *old = std::move(mod);
+        if (!shown) continue;
+        // The same page, at the same place in it, with the mouse where it was.
+        const auto& pages = old->pages;
+        if (page >= pages.size() || pages[page].name != page_name) {
+            const auto same = std::find_if(pages.begin(), pages.end(), [&](const McmPage& p) { return p.name == page_name; });
+            selected_page_ = same != pages.end() ? static_cast<int>(same - pages.begin())
+                                                 : std::max(0, std::min(selected_page_, static_cast<int>(pages.size()) - 1));
+        }
+        const float scroll = content_scroll_;
+        rebuild_page_layout();
+        content_scroll_ = clampf(scroll, 0.0f, content_max_scroll_);
+        on_hud_hover(std::string(hovered_id_).c_str());
+    }
+    updated_mods_.clear();
+}
+
 void McmScreen::close() {
+    close_picker(true);
     open_ = false;
+    updated_mods_.clear();
     dragging_ctrl_ = -1;
     capturing_ctrl_ = -1;
     capture_pulse_ = 0.0f;
@@ -1987,6 +2063,10 @@ void McmScreen::set_status(const std::string& msg, bool live_ok) {
 }
 
 void McmScreen::rebuild_page_layout() {
+    pick_ctrl_ = -1;
+    pick_drag_ = PickDrag::None;
+    pick_changed_ = false;
+    pick_typed_.clear();
     layout_.clear();
     content_scroll_ = 0.0f;
     content_max_scroll_ = 0.0f;
@@ -2105,6 +2185,239 @@ void McmScreen::update_slider_from_norm_x(int ctrl_index, float norm_x, const Ui
     }
 }
 
+// ---- Colour picker: a field of saturation and brightness, a strip of hues, ready colours and a code to type.
+namespace {
+constexpr float kPickW = 764.0f, kPickH = 372.0f, kPickX = kPaneX + (kPaneW - kPickW) * 0.5f, kPickY = kBodyTop + 10.0f; // above the bars' preview
+constexpr float kFieldX = kPickX + 34.0f, kFieldY = kPickY + 70.0f, kFieldW = 336.0f, kFieldH = 262.0f;
+constexpr float kHueX = kFieldX + kFieldW + 20.0f, kHueW = 24.0f;
+constexpr float kPickSideX = kHueX + kHueW + 32.0f, kPickSideW = kPickX + kPickW - 34.0f - kPickSideX;
+constexpr const char* kPickSwatches[] = {"294F88", "1F6F78", "2F6B3E", "8A7A26", "A88242", "A3561E", "7E1822", // the bars' own ones are in this row
+                                         "4C94E8", "4E3FA0", "7A3FA6", "A33A62", "D8CBB4", "6E6A68", "E02832"};
+
+uint32_t hsv_rgb(float h, float s, float v) {
+    const float p = (h - std::floor(h)) * 6.0f;
+    const int k = static_cast<int>(p);
+    const float f = p - static_cast<float>(k), x = v * (1.0f - s), y = v * (1.0f - s * f), z = v * (1.0f - s * (1.0f - f));
+    const float r = k == 0 || k == 5 ? v : (k == 1 ? y : (k == 4 ? z : x));
+    const float g = k == 1 || k == 2 ? v : (k == 0 ? z : (k == 3 ? y : x));
+    const float b = k == 3 || k == 4 ? v : (k == 2 ? z : (k == 5 ? y : x));
+    const auto byte = [](float c) { return static_cast<uint32_t>(std::lround(clampf(c, 0.0f, 1.0f) * 255.0f)); };
+    return (byte(r) << 16) | (byte(g) << 8) | byte(b);
+}
+void rgb_hsv(uint32_t rgb, float& h, float& s, float& v) { // h stays for a grey
+    const float r = static_cast<float>((rgb >> 16) & 255u) / 255.0f, g = static_cast<float>((rgb >> 8) & 255u) / 255.0f, b = static_cast<float>(rgb & 255u) / 255.0f;
+    v = std::max(r, std::max(g, b));
+    const float d = v - std::min(r, std::min(g, b));
+    s = v > 0.0f ? d / v : 0.0f;
+    if (d < 0.0001f) return;
+    h = (v == r ? (g - b) / d : (v == g ? 2.0f + (b - r) / d : 4.0f + (r - g) / d)) / 6.0f;
+    if (h < 0.0f) h += 1.0f;
+}
+} // namespace
+
+McmControl* McmScreen::picked_control() {
+    if (pick_ctrl_ < 0 || selected_mod_ < 0 || selected_mod_ >= static_cast<int>(mods_.size())) return nullptr;
+    auto& mod = mods_[static_cast<size_t>(selected_mod_)];
+    if (selected_page_ < 0 || selected_page_ >= static_cast<int>(mod.pages.size())) return nullptr;
+    auto& ctrls = mod.pages[static_cast<size_t>(selected_page_)].controls;
+    if (pick_ctrl_ >= static_cast<int>(ctrls.size()) || ctrls[static_cast<size_t>(pick_ctrl_)].kind != McmKind::Color) return nullptr;
+    return &ctrls[static_cast<size_t>(pick_ctrl_)];
+}
+
+void McmScreen::open_picker(int ctrl_index) {
+    pick_ctrl_ = ctrl_index;
+    const McmControl* c = picked_control();
+    if (!c) { pick_ctrl_ = -1; return; }
+    uint32_t rgb = 0xFFFFFFu;
+    if (!parse_rgb(c->value.c_str(), rgb)) parse_rgb(c->default_value.c_str(), rgb);
+    pick_h_ = 0.0f;
+    rgb_hsv(rgb, pick_h_, pick_s_, pick_v_);
+    pick_before_ = c->value;
+    pick_typed_.clear();
+    pick_drag_ = PickDrag::None;
+    pick_changed_ = false;
+    pick_wait_ = 0.0f;
+}
+
+void McmScreen::close_picker(bool keep) {
+    if (McmControl* c = picked_control()) {
+        if (!keep && c->value != pick_before_) { c->value = pick_before_; pick_changed_ = true; }
+        if (pick_changed_) apply_control(mods_[static_cast<size_t>(selected_mod_)], *c, false);
+    }
+    pick_changed_ = false;
+    pick_drag_ = PickDrag::None;
+    pick_ctrl_ = -1;
+}
+
+void McmScreen::pick(float h, float s, float v) {
+    pick_h_ = clampf(h, 0.0f, 0.9999f);
+    pick_s_ = clampf(s, 0.0f, 1.0f);
+    pick_v_ = clampf(v, 0.0f, 1.0f);
+    pick_typed_.clear();
+    McmControl* c = picked_control();
+    if (!c) return;
+    char code[12];
+    std::snprintf(code, sizeof(code), "%s%06X", !c->default_value.empty() && c->default_value[0] == '#' ? "#" : "", hsv_rgb(pick_h_, pick_s_, pick_v_));
+    if (c->value != code) { c->value = code; pick_changed_ = true; }
+}
+
+void McmScreen::pick_value(const std::string& value) {
+    uint32_t rgb = 0;
+    McmControl* c = picked_control();
+    if (!c || !parse_rgb(value.c_str(), rgb)) return;
+    rgb_hsv(rgb, pick_h_, pick_s_, pick_v_);
+    pick_typed_.clear();
+    char code[12]; // exactly this colour, not what hue, saturation and brightness round it to
+    std::snprintf(code, sizeof(code), "%s%06X", !c->default_value.empty() && c->default_value[0] == '#' ? "#" : "", rgb);
+    if (c->value != code) { c->value = code; pick_changed_ = true; }
+}
+
+void McmScreen::pick_at(float norm_x, float norm_y) {
+    const MenuFrame mf(last_vp_);
+    const float fx = (norm_x - mf.x(kFieldX)) / mf.dw(kFieldW), fy = (norm_y - mf.y(kFieldY)) / mf.dh(kFieldH);
+    if (pick_drag_ == PickDrag::Field) pick(pick_h_, fx, 1.0f - fy);
+    else if (pick_drag_ == PickDrag::Hue) pick(clampf(fy, 0.0f, 0.9999f), pick_s_, pick_v_);
+}
+
+bool McmScreen::picker_key(const char* key) {
+    if (_stricmp(key, "ESCAPE") == 0) { close_picker(false); return true; }
+    if (_stricmp(key, "enter") == 0 || _stricmp(key, "return") == 0) { close_picker(true); return true; }
+    if (_stricmp(key, "leftarrow") == 0)  { pick(pick_h_, pick_s_ - 0.04f, pick_v_); return true; }
+    if (_stricmp(key, "rightarrow") == 0) { pick(pick_h_, pick_s_ + 0.04f, pick_v_); return true; }
+    if (_stricmp(key, "uparrow") == 0)    { pick(pick_h_, pick_s_, pick_v_ + 0.04f); return true; }
+    if (_stricmp(key, "downarrow") == 0)  { pick(pick_h_, pick_s_, pick_v_ - 0.04f); return true; }
+    if (_stricmp(key, "pgup") == 0)       { pick(pick_h_ - 0.02f, pick_s_, pick_v_); return true; }
+    if (_stricmp(key, "pgdn") == 0)       { pick(pick_h_ + 0.02f, pick_s_, pick_v_); return true; }
+    if (_stricmp(key, "BACKSPACE") == 0) {
+        if (!pick_typed_.empty()) pick_typed_.pop_back();
+        return true;
+    }
+    if (key[1] != '\0') return true;
+    const char k = static_cast<char>(std::toupper(static_cast<unsigned char>(key[0])));
+    if (k == 'V') { // paste
+        std::string text;
+        if (OpenClipboard(nullptr)) {
+            if (const HANDLE h = GetClipboardData(CF_TEXT)) {
+                const size_t cap = std::min<size_t>(64, GlobalSize(h));
+                if (cap > 0) {
+                    if (const char* p = static_cast<const char*>(GlobalLock(h))) { text.assign(p, strnlen(p, cap)); GlobalUnlock(h); }
+                }
+            }
+            CloseClipboard();
+        }
+        pick_value(text);
+        return true;
+    }
+    if (std::isxdigit(static_cast<unsigned char>(k))) {
+        pick_typed_.push_back(k);
+        if (pick_typed_.size() >= 6) pick_value(pick_typed_); // clears it
+    }
+    return true;
+}
+
+void McmScreen::draw_picker(UiCanvas& canvas, const MenuFrame& mf, float a, float dt, float mouse_x, float mouse_y, bool mouse1_down) {
+    McmControl* c = picked_control();
+    if (!c) { pick_ctrl_ = -1; return; }
+    if (pick_drag_ != PickDrag::None) {
+        if (mouse1_down) pick_at(mouse_x, mouse_y);
+        else pick_drag_ = PickDrag::None;
+    }
+    pick_wait_ = std::max(0.0f, pick_wait_ - dt);
+    if (pick_changed_ && (pick_wait_ <= 0.0f || pick_drag_ == PickDrag::None)) {
+        pick_changed_ = false;
+        pick_wait_ = 0.1f;
+        apply_control(mods_[static_cast<size_t>(selected_mod_)], *c, false);
+    }
+
+    constexpr int Z = kZMcm + 20;
+    canvas.box("mcm.ck.out", 0.0f, 0.0f, 1.0f, 1.0f, 0x00000000u, 0, Z); // a click beside it: done
+    canvas.clickable("mcm.ck.out", true);
+    canvas.box("mcm.ck.bg", mf.x(kPickX), mf.y(kPickY), mf.dw(kPickW), mf.dh(kPickH), mul_alpha(0x0C080CFAu, a), mul_alpha(kGilt, a * 0.90f), Z + 1, mf.dh(4.0f));
+    canvas.clickable("mcm.ck.bg", true);
+    canvas.box("mcm.ck.in", mf.x(kPickX + 8.0f), mf.y(kPickY + 8.0f), mf.dw(kPickW - 16.0f), mf.dh(kPickH - 16.0f), 0x00000000u,
+               mul_alpha(0xC9A35C3Cu, a), Z + 2, mf.dh(2.0f));
+    const std::string title = lang::upper(lang::fill("%s Color", {lang::tr(c->label)}));
+    canvas.text("mcm.ck.t", title.c_str(), mf.x(kPickX + kPickW * 0.5f), mf.y(kPickY + 38.0f), mul_alpha(kGiltHi, a),
+                fit_px(canvas, mf, title.c_str(), 16.0f, caps_face_, 700, kPickW - 80.0f), caps_face_, 700, 0, 1, 1, Z + 4);
+
+    // The field: white to the hue from left to right, down to black
+    const float fx = mf.x(kFieldX), fy = mf.y(kFieldY), fw = mf.dw(kFieldW), fh = mf.dh(kFieldH);
+    const uint32_t pure = (hsv_rgb(pick_h_, 1.0f, 1.0f) << 8) | 0xFFu;
+    uint32_t rgb = hsv_rgb(pick_h_, pick_s_, pick_v_);
+    parse_rgb(c->value.c_str(), rgb);
+    canvas.box("mcm.ck.sv", fx, fy, fw, fh, mul_alpha(0xFFFFFFFFu, a), 0, Z + 4, 0.0f, mul_alpha(pure, a), BLSE_GRADIENT_HORIZONTAL);
+    canvas.clickable("mcm.ck.sv", true);
+    canvas.box("mcm.ck.sb", fx, fy, fw, fh, 0x00000000u, 0, Z + 5, 0.0f, mul_alpha(0x000000FFu, a), BLSE_GRADIENT_VERTICAL);
+    canvas.box("mcm.ck.sf", fx, fy, fw, fh, 0x00000000u, mul_alpha(kGiltDim, a), Z + 6);
+    const float cx = fx + fw * pick_s_, cy = fy + fh * (1.0f - pick_v_);
+    canvas.circle("mcm.ck.c1", cx, cy, mf.dh(9.0f), mul_alpha(0x000000C0u, a), 0, Z + 7);
+    canvas.circle("mcm.ck.c2", cx, cy, mf.dh(7.6f), mul_alpha(0xFFFFFFFFu, a), 0, Z + 8);
+    canvas.circle("mcm.ck.c3", cx, cy, mf.dh(5.6f), mul_alpha((rgb << 8) | 0xFFu, a), 0, Z + 9);
+
+    // The hues
+    const float hx = mf.x(kHueX), hw = mf.dw(kHueW);
+    char id[32];
+    for (int i = 0; i < 6; ++i) {
+        std::snprintf(id, sizeof(id), "mcm.ck.h%d", i);
+        canvas.box(id, hx, fy + fh * static_cast<float>(i) / 6.0f, hw, fh / 6.0f, mul_alpha((hsv_rgb(static_cast<float>(i) / 6.0f, 1.0f, 1.0f) << 8) | 0xFFu, a), 0, Z + 4,
+                   0.0f, mul_alpha((hsv_rgb(static_cast<float>(i + 1) / 6.0f, 1.0f, 1.0f) << 8) | 0xFFu, a), BLSE_GRADIENT_VERTICAL);
+    }
+    canvas.box("mcm.ck.hue", hx, fy, hw, fh, 0x00000000u, mul_alpha(kGiltDim, a), Z + 6);
+    canvas.clickable("mcm.ck.hue", true);
+    const float hy = fy + fh * pick_h_;
+    canvas.box("mcm.ck.hm", hx - mf.dw(4.0f), hy - mf.dh(3.0f), hw + mf.dw(8.0f), mf.dh(6.0f), mul_alpha(pure, a), mul_alpha(0xFFFFFFFFu, a), Z + 8, mf.dh(2.0f));
+
+    // Before and now, the code, ready colours
+    const float half = (kPickSideW - 10.0f) * 0.5f;
+    uint32_t before = rgb;
+    parse_rgb(pick_before_.c_str(), before);
+    const auto swatch = [&](const char* sid, const char* name, float x, uint32_t col, bool click) {
+        canvas.box(sid, mf.x(x), mf.y(kFieldY), mf.dw(half), mf.dh(44.0f), mul_alpha((col << 8) | 0xFFu, a),
+                   mul_alpha(click && hovered_id_ == sid ? kGiltHi : kGiltDim, a), Z + 4, mf.dh(3.0f));
+        if (click) canvas.clickable(sid, true);
+        char tid[24];
+        std::snprintf(tid, sizeof(tid), "%s.t", sid);
+        canvas.text(tid, lang::tr(name), mf.x(x + half * 0.5f), mf.y(kFieldY + 58.0f), mul_alpha(kMuted, a), mf.font(14.5f), text_face_, 400, 0, 1, 1, Z + 4);
+    };
+    swatch("mcm.ck.old", "Before", kPickSideX, before, true);
+    swatch("mcm.ck.now", "Now", kPickSideX + half + 10.0f, rgb, false);
+    const float code_y = kFieldY + 98.0f;
+    canvas.box("mcm.ck.x", mf.x(kPickSideX), mf.y(code_y - 18.0f), mf.dw(kPickSideW), mf.dh(36.0f), mul_alpha(0x17120FF0u, a),
+               mul_alpha(pick_typed_.empty() ? kGiltDim : kGiltHi, a), Z + 4, mf.dh(3.0f));
+    char code[24];
+    if (pick_typed_.empty()) std::snprintf(code, sizeof(code), "#%06X", rgb);
+    else std::snprintf(code, sizeof(code), "#%s_", pick_typed_.c_str());
+    canvas.text("mcm.ck.xt", code, mf.x(kPickSideX + kPickSideW * 0.5f), mf.y(code_y), mul_alpha(kBone, a), mf.font(19.0f), text_face_, 700, 0, 1, 1, Z + 5);
+    canvas.text("mcm.ck.xh", "Type a color code, or press V to paste one.", mf.x(kPickSideX + kPickSideW * 0.5f), mf.y(code_y + 24.0f), mul_alpha(kDim, a),
+                mf.font(14.0f), text_face_, 400, BLSE_FONT_ITALIC, 1, 0, Z + 5, mf.dw(kPickSideW));
+    constexpr int kCount = static_cast<int>(sizeof(kPickSwatches) / sizeof(kPickSwatches[0])), kInRow = kCount / 2;
+    const float pitch = kPickSideW / static_cast<float>(kInRow);
+    for (int i = 0; i < kCount; ++i) {
+        uint32_t col = 0;
+        parse_rgb(kPickSwatches[i], col);
+        std::snprintf(id, sizeof(id), "mcm.ck.p%d", i);
+        const bool hot = hovered_id_ == id;
+        canvas.box(id, mf.x(kPickSideX + pitch * static_cast<float>(i % kInRow) + 3.0f), mf.y(kFieldY + 154.0f + 32.0f * static_cast<float>(i / kInRow)),
+                   mf.dw(pitch - 6.0f), mf.dh(26.0f), mul_alpha((col << 8) | 0xFFu, a), mul_alpha(hot || col == rgb ? kGiltHi : 0x000000A0u, a), Z + 5, mf.dh(3.0f));
+        canvas.clickable(id, true);
+    }
+    const auto button = [&](const char* bid, const char* name, float cx_ref, float w) {
+        const std::string label = lang::upper(lang::tr(std::string(name)));
+        const float h = step_hot(bid, hovered_id_ == bid, dt);
+        canvas.box(bid, mf.x(cx_ref - w * 0.5f), mf.y(kFieldY + kFieldH - 34.0f), mf.dw(w), mf.dh(34.0f), mul_alpha(lerp_color(0x1A1310E0u, 0x3A2A18F0u, h), a),
+                   mul_alpha(lerp_color(kGiltDim, kGiltHi, h), a * 0.9f), Z + 5, mf.dh(3.0f));
+        canvas.clickable(bid, true);
+        char tid[24];
+        std::snprintf(tid, sizeof(tid), "%s.t", bid);
+        canvas.text(tid, label.c_str(), mf.x(cx_ref), mf.y(kFieldY + kFieldH - 17.0f), mul_alpha(lerp_color(kBone, kGiltHi, h), a),
+                    fit_px(canvas, mf, label.c_str(), 13.0f, caps_face_, 700, w - 12.0f), caps_face_, 700, 0, 1, 1, Z + 6);
+    };
+    const float bw = (kPickSideW - 16.0f) / 3.0f;
+    button("mcm.ck.def", "Default", kPickSideX + bw * 0.5f, bw);
+    button("mcm.ck.no", "Cancel", kPickSideX + bw * 1.5f + 8.0f, bw);
+    button("mcm.ck.ok", "Done", kPickSideX + bw * 2.5f + 16.0f, bw);
+}
+
 void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, bool mouse1_down) {
     if (!open_) return;
     last_vp_ = canvas.viewport();
@@ -2119,7 +2432,7 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
             dragging_ctrl_ = -1;
         }
     }
-    (void)mouse_y;
+    take_updated_mods();
 
     const MenuFrame mf(last_vp_);
     const float a = smooth01(appear_);
@@ -2225,7 +2538,7 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
             if (ry + kSideRowH < body_top || ry > kBodyBot) continue;
             const auto& m = mods_[static_cast<size_t>(i)];
             std::snprintf(id, sizeof(id), "mcm.m%d", i);
-            const bool hot = (hovered_id_ == id);
+            const bool hot = (hovered_id_ == id) || (key_focus_ && i == focused_mod_);
             const float h = step_hot(id, hot, dt);
             const float rh = kSideRowH - 4.0f;
             canvas.box(id, mf.x(kSideX), mf.y(ry), mf.dw(kSideW), mf.dh(rh),
@@ -2371,7 +2684,15 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
         }
 
         // ---- Right pane: Two-column Settings Grid
-        canvas.box("mcm.vr.c", mf.x(kColDivX), mf.y(kBodyTop + 8.0f), mf.dw(1.0f), mf.dh(kBodyH - 16.0f),
+        // GiltUI's Bars page shows what it changes, in the room under its settings.
+        const float preview_top = kBodyBot - 356.0f;
+        bool bar_page = false;
+        if (bar_preview_ && ieq(mod.id, "giltui") && content_max_scroll_ <= 1.0f && selected_page_ >= 0 &&
+            selected_page_ < static_cast<int>(mod.pages.size())) {
+            const auto& cs = mod.pages[static_cast<size_t>(selected_page_)].controls;
+            bar_page = std::any_of(cs.begin(), cs.end(), [](const McmControl& c) { return ieq(c.section, "Bars"); });
+        }
+        canvas.box("mcm.vr.c", mf.x(kColDivX), mf.y(kBodyTop + 8.0f), mf.dw(1.0f), mf.dh((bar_page ? preview_top - 24.0f - kBodyTop : kBodyH) - 16.0f),
                    mul_alpha(0xC9A35C22u, a), 0, kZMcm + 4);
 
         content_scroll_ = clampf(content_scroll_, 0.0f, content_max_scroll_);
@@ -2527,8 +2848,8 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
                                BLSE_GRADIENT_NONE, true, pane_clip);
                     canvas.clickable(id, true);
                     std::snprintf(id, sizeof(id), "mcm.cp%d.t", ci);
-                    canvas.text(id, "\xE2\x97\x82", mf.x(cx0 + kColW - 184.0f), mf.y(mid_y),
-                                mul_alpha(lhot ? kGiltHi : kGiltDim, a), mf.font(14.0f), text_face_, 700, 0, 1, 1, kZMcm + 7, 0.0f, 1.0f, true, pane_clip);
+                    canvas.text(id, "\xE2\x80\xB9", mf.x(cx0 + kColW - 184.0f), mf.y(mid_y - 1.5f),
+                                mul_alpha(lhot ? kGiltHi : kGiltDim, a), mf.font(24.0f), text_face_, 700, 0, 1, 1, kZMcm + 7, 0.0f, 1.0f, true, pane_clip);
 
                     std::snprintf(id, sizeof(id), "mcm.cn%d", ci);
                     const bool rhot = (hovered_id_ == id);
@@ -2537,8 +2858,8 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
                                BLSE_GRADIENT_NONE, true, pane_clip);
                     canvas.clickable(id, true);
                     std::snprintf(id, sizeof(id), "mcm.cn%d.t", ci);
-                    canvas.text(id, "\xE2\x96\xB8", mf.x(cx0 + kColW - 16.0f), mf.y(mid_y),
-                                mul_alpha(rhot ? kGiltHi : kGiltDim, a), mf.font(14.0f), text_face_, 700, 0, 1, 1, kZMcm + 7, 0.0f, 1.0f, true, pane_clip);
+                    canvas.text(id, "\xE2\x80\xBA", mf.x(cx0 + kColW - 16.0f), mf.y(mid_y - 1.5f),
+                                mul_alpha(rhot ? kGiltHi : kGiltDim, a), mf.font(24.0f), text_face_, 700, 0, 1, 1, kZMcm + 7, 0.0f, 1.0f, true, pane_clip);
 
                     std::snprintf(id, sizeof(id), "mcm.c%d.v", ci);
                     canvas.text(id, shown.c_str(), mf.x(cx0 + kColW - 100.0f), mf.y(mid_y),
@@ -2562,6 +2883,20 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
                                 mf.x(kx + kw * 0.5f), mf.y(mid_y),
                                 mul_alpha(is_cap ? kGiltHi : (khot ? kGiltHi : kBone), a),
                                 mf.font(13.0f), caps_face_, 700, 0, 1, 1,
+                                kZMcm + 7, 0.0f, 1.0f, true, pane_clip);
+                } else if (c.kind == McmKind::Color) {
+                    uint32_t rgb = 0xFFFFFFu;
+                    parse_rgb(c.value.c_str(), rgb) || parse_rgb(c.default_value.c_str(), rgb);
+                    std::snprintf(id, sizeof(id), "mcm.co%d", ci);
+                    const bool chot = hot || hovered_id_ == id || pick_ctrl_ == ci;
+                    const float kw = 84.0f, kh = 24.0f, kx = cx0 + kColW - kw - 6.0f;
+                    canvas.box(id, mf.x(kx), mf.y(mid_y - kh * 0.5f), mf.dw(kw), mf.dh(kh), mul_alpha((rgb << 8) | 0xFFu, a),
+                               mul_alpha(chot ? kGiltHi : kGiltDim, a), kZMcm + 6, mf.dh(3.0f), 0, BLSE_GRADIENT_NONE, true, pane_clip);
+                    canvas.clickable(id, true);
+                    char code[12];
+                    std::snprintf(code, sizeof(code), "#%06X", rgb);
+                    std::snprintf(id, sizeof(id), "mcm.c%d.v", ci);
+                    canvas.text(id, code, mf.x(kx - 14.0f), mf.y(mid_y), mul_alpha(chot ? kGiltHi : kMuted, a), mf.font(15.0f), text_face_, 400, 0, 2, 1,
                                 kZMcm + 7, 0.0f, 1.0f, true, pane_clip);
                 } else if (c.kind == McmKind::Action) {
                     const std::string bl = lang::upper(lang::tr(c.button_label.empty() ? std::string("APPLY") : c.button_label));
@@ -2597,6 +2932,26 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
                                 kZMcm + 7, 0.0f, 1.0f, true, pane_clip);
                 }
             }
+        }
+
+        if (bar_page) {
+            const float top = preview_top, mid = kPaneX + kPaneW * 0.5f;
+            const std::string title = lang::upper(lang::tr(std::string("Preview")));
+            const int tpx = mf.font(15.0f);
+            const float half = text_w_ref(canvas, mf, title.c_str(), tpx, caps_face_, 700) * 0.5f + 18.0f;
+            canvas.text("mcm.pv.t", title.c_str(), mf.x(mid), mf.y(top), mul_alpha(kGilt, a), tpx, caps_face_, 700, 0, 1, 1, kZMcm + 6);
+            canvas.box("mcm.pv.l", mf.x(kPaneX + 4.0f), mf.y(top), mf.dw(mid - half - kPaneX - 4.0f), mf.dh(1.0f), mul_alpha(0xC9A35C0Cu, a),
+                       0, kZMcm + 5, 0.0f, mul_alpha(0xC9A35C66u, a), BLSE_GRADIENT_HORIZONTAL);
+            canvas.box("mcm.pv.r", mf.x(mid + half), mf.y(top), mf.dw(kPaneRight - 4.0f - mid - half), mf.dh(1.0f), mul_alpha(0xC9A35C66u, a),
+                       0, kZMcm + 5, 0.0f, mul_alpha(0xC9A35C0Cu, a), BLSE_GRADIENT_HORIZONTAL);
+            const float bars_x = kPaneX + 300.0f, first = top + 58.0f, step = 72.0f;
+            const char* names[4] = {"Health", "Blood", "Feeding", "Progress"};
+            for (int i = 0; i < 4; ++i) {
+                std::snprintf(id, sizeof(id), "mcm.pv.c%d", i);
+                canvas.text(id, lang::tr(names[i]), mf.x(bars_x - 36.0f), mf.y(first + step * static_cast<float>(i)),
+                            mul_alpha(kMuted, a), mf.font(17.0f), text_face_, 400, 0, 2, 1, kZMcm + 6);
+            }
+            bar_preview_(canvas, mf.x(bars_x), mf.y(first), mf.dh(step), a, kZMcm + 6);
         }
 
         // Scrollbar on right edge when content overflows.
@@ -2695,6 +3050,8 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
     }
     draw_glow_btn("mcm.close", "CLOSE", kPaneRight - 78.0f);
 
+    if (pick_ctrl_ >= 0) draw_picker(canvas, mf, a, dt, mouse_x, mouse_y, mouse1_down);
+
     // ---- Interactive Hotkey Capture Modal
     if (capturing_ctrl_ >= 0 && has_mod && selected_page_ >= 0 &&
         selected_page_ < static_cast<int>(mods_[static_cast<size_t>(selected_mod_)].pages.size())) {
@@ -2749,6 +3106,7 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
 void McmScreen::on_hud_hover(const char* id) {
     if (!open_) return;
     hovered_id_ = id ? id : "";
+    key_focus_ = false; // the mouse takes over
     hovered_ctrl_ = -1;
     if (!id || std::strncmp(id, "mcm.", 4) != 0) return;
     const char* s = id + 4;
@@ -2756,7 +3114,7 @@ void McmScreen::on_hud_hover(const char* id) {
         hovered_ctrl_ = std::atoi(s + 1);
     } else if ((std::strncmp(s, "sl", 2) == 0 || std::strncmp(s, "sm", 2) == 0 || std::strncmp(s, "sp", 2) == 0 ||
                 std::strncmp(s, "cp", 2) == 0 || std::strncmp(s, "cn", 2) == 0 || std::strncmp(s, "ac", 2) == 0 ||
-                std::strncmp(s, "hk", 2) == 0) &&
+                std::strncmp(s, "hk", 2) == 0 || std::strncmp(s, "co", 2) == 0) &&
                std::isdigit(static_cast<unsigned char>(s[2]))) {
         hovered_ctrl_ = std::atoi(s + 2);
     }
@@ -2764,14 +3122,32 @@ void McmScreen::on_hud_hover(const char* id) {
 
 bool McmScreen::on_hud_click(const char* id, const char* btn, float norm_x, float norm_y) {
     if (!open_ || !id || !btn) return false;
-    (void)norm_y;
-
     // While capturing a hotkey, clicking with MOUSE1 cancels capture and swallows clicks behind the modal.
     if (capturing_ctrl_ >= 0) {
         if (_stricmp(btn, "MOUSE1") == 0) {
             capturing_ctrl_ = -1;
             capture_pulse_ = 0.0f;
             set_status("Hotkey rebind cancelled", true);
+        }
+        return true;
+    }
+
+    if (pick_ctrl_ >= 0) { // the picker is over everything else
+        if (_stricmp(btn, "MOUSE1") != 0) return true;
+        if (std::strcmp(id, "mcm.ck.sv") == 0 || std::strcmp(id, "mcm.ck.hue") == 0) {
+            pick_drag_ = id[7] == 's' ? PickDrag::Field : PickDrag::Hue;
+            pick_at(norm_x, norm_y);
+        } else if (std::strncmp(id, "mcm.ck.p", 8) == 0) {
+            const int n = std::atoi(id + 8);
+            if (n >= 0 && n < static_cast<int>(sizeof(kPickSwatches) / sizeof(kPickSwatches[0]))) pick_value(kPickSwatches[n]);
+        } else if (std::strcmp(id, "mcm.ck.def") == 0) {
+            if (const McmControl* c = picked_control()) pick_value(c->default_value);
+        } else if (std::strcmp(id, "mcm.ck.old") == 0) {
+            pick_value(pick_before_);
+        } else if (std::strcmp(id, "mcm.ck.no") == 0) {
+            close_picker(false);
+        } else if (std::strcmp(id, "mcm.ck.ok") == 0 || std::strcmp(id, "mcm.ck.out") == 0) {
+            close_picker(true);
         }
         return true;
     }
@@ -2896,6 +3272,11 @@ bool McmScreen::on_hud_click(const char* id, const char* btn, float norm_x, floa
         return true;
     }
 
+    if (std::strncmp(s, "co", 2) == 0 && std::isdigit(static_cast<unsigned char>(s[2]))) {
+        open_picker(std::atoi(s + 2));
+        return true;
+    }
+
     // Action button
     if (std::strncmp(s, "ac", 2) == 0 && std::isdigit(static_cast<unsigned char>(s[2]))) {
         const int ci = std::atoi(s + 2);
@@ -2924,6 +3305,8 @@ bool McmScreen::on_hud_click(const char* id, const char* btn, float norm_x, floa
             } else if (c.kind == McmKind::Hotkey) {
                 capturing_ctrl_ = ci;
                 capture_pulse_ = 0.0f;
+            } else if (c.kind == McmKind::Color) {
+                open_picker(ci);
             } else if (c.kind == McmKind::Action) {
                 apply_control(mod, c, true);
             }
@@ -2936,6 +3319,7 @@ bool McmScreen::on_hud_click(const char* id, const char* btn, float norm_x, floa
 
 bool McmScreen::on_key(const char* key) {
     if (!open_ || !key || !*key) return false;
+    if (pick_ctrl_ >= 0) return picker_key(key);
     if (capturing_ctrl_ >= 0) {
         if (_stricmp(key, "ESCAPE") == 0) {
             capturing_ctrl_ = -1;
@@ -2970,8 +3354,10 @@ bool McmScreen::on_key(const char* key) {
     }
     if (_stricmp(key, "ESCAPE") == 0) {
         if (selected_mod_ >= 0) {
+            focused_mod_ = selected_mod_;
             selected_mod_ = -1;
             selected_page_ = 0;
+            hovered_ctrl_ = -1;
             side_scroll_ = 0.0f;
             rebuild_page_layout();
         } else {
@@ -2980,12 +3366,190 @@ bool McmScreen::on_key(const char* key) {
         return true;
     }
     if (_stricmp(key, "BACKSPACE") == 0 && selected_mod_ >= 0) {
+        focused_mod_ = selected_mod_;
         selected_mod_ = -1;
         selected_page_ = 0;
+        hovered_ctrl_ = -1;
         side_scroll_ = 0.0f;
         rebuild_page_layout();
         return true;
     }
+
+    const bool k_up    = (_stricmp(key, "uparrow") == 0 || _stricmp(key, "w") == 0);
+    const bool k_down  = (_stricmp(key, "downarrow") == 0 || _stricmp(key, "s") == 0);
+    const bool k_left  = (_stricmp(key, "leftarrow") == 0 || _stricmp(key, "a") == 0);
+    const bool k_right = (_stricmp(key, "rightarrow") == 0 || _stricmp(key, "d") == 0);
+    const bool k_ok    = (_stricmp(key, "enter") == 0 || _stricmp(key, "return") == 0 ||
+                          _stricmp(key, "e") == 0 || _stricmp(key, "space") == 0);
+    const bool k_prevp = (_stricmp(key, "q") == 0 || _stricmp(key, "pgup") == 0);
+    const bool k_nextp = (_stricmp(key, "tab") == 0 || _stricmp(key, "pgdn") == 0);
+    if (k_up || k_down || k_left || k_right || k_ok) key_focus_ = true;
+
+    auto focus_first_ctrl = [&]() {
+        hovered_ctrl_ = -1;
+        hovered_id_.clear();
+        if (selected_mod_ < 0 || selected_mod_ >= static_cast<int>(mods_.size())) return;
+        const auto& mod = mods_[static_cast<size_t>(selected_mod_)];
+        if (selected_page_ < 0 || selected_page_ >= static_cast<int>(mod.pages.size())) return;
+        const auto& ctrls = mod.pages[static_cast<size_t>(selected_page_)].controls;
+        for (const auto& item : layout_) {
+            if (item.ctrl_index >= 0 && item.ctrl_index < static_cast<int>(ctrls.size()) &&
+                ctrls[static_cast<size_t>(item.ctrl_index)].kind != McmKind::Header) {
+                hovered_ctrl_ = item.ctrl_index;
+                break;
+            }
+        }
+    };
+
+    // Mod list view (selected_mod_ < 0)
+    if (selected_mod_ < 0) {
+        const int nm = static_cast<int>(mods_.size());
+        if (nm <= 0) return true;
+        focused_mod_ = std::clamp(focused_mod_, 0, nm - 1);
+        // From the row the pointer rests on, if there is one
+        if ((k_up || k_down) && hovered_id_.rfind("mcm.m", 0) == 0 && std::isdigit(static_cast<unsigned char>(hovered_id_[5])))
+            focused_mod_ = std::clamp(std::atoi(hovered_id_.c_str() + 5), 0, nm - 1);
+        if (k_up || k_down) {
+            focused_mod_ = (focused_mod_ + (k_down ? 1 : nm - 1)) % nm;
+            hovered_id_.clear();
+            const float row_top = 14.0f + static_cast<float>(focused_mod_) * kSideRowH;
+            const float body_h = kBodyBot - (kFrameY + 28.0f);
+            if (row_top < side_scroll_) side_scroll_ = row_top;
+            else if (row_top + kSideRowH > side_scroll_ + body_h) side_scroll_ = row_top + kSideRowH - body_h;
+            side_scroll_ = clampf(side_scroll_, 0.0f, side_max_scroll_);
+            return true;
+        }
+        if (k_ok || k_right) {
+            selected_mod_ = focused_mod_;
+            selected_page_ = 0;
+            side_scroll_ = 0.0f;
+            rebuild_page_layout();
+            focus_first_ctrl();
+            return true;
+        }
+        return true;
+    }
+
+    // Inside a mod's settings page
+    if (selected_mod_ >= static_cast<int>(mods_.size())) return true;
+    auto& mod = mods_[static_cast<size_t>(selected_mod_)];
+    const int np = static_cast<int>(mod.pages.size());
+    if (np <= 0) return true;
+
+    if ((k_prevp || k_nextp) && np > 1) {
+        selected_page_ = (selected_page_ + (k_nextp ? 1 : np - 1)) % np;
+        rebuild_page_layout();
+        focus_first_ctrl();
+        return true;
+    }
+
+    if (selected_page_ < 0 || selected_page_ >= np) return true;
+    auto& ctrls = mod.pages[static_cast<size_t>(selected_page_)].controls;
+
+    // Collect interactive controls in visual order (column 0 top->bottom, then column 1 top->bottom)
+    std::vector<const LayoutItem*> focusable;
+    for (int col = 0; col <= 1; ++col) {
+        for (const auto& item : layout_) {
+            if (item.column != col) continue;
+            if (item.ctrl_index >= 0 && item.ctrl_index < static_cast<int>(ctrls.size()) &&
+                ctrls[static_cast<size_t>(item.ctrl_index)].kind != McmKind::Header) {
+                focusable.push_back(&item);
+            }
+        }
+    }
+    if (focusable.empty()) return true;
+
+    int fpos = -1;
+    for (int i = 0; i < static_cast<int>(focusable.size()); ++i) {
+        if (focusable[static_cast<size_t>(i)]->ctrl_index == hovered_ctrl_) { fpos = i; break; }
+    }
+    if (fpos < 0) {
+        fpos = 0;
+        hovered_ctrl_ = focusable[0]->ctrl_index;
+    }
+
+    auto ensure_visible = [&](const LayoutItem* it) {
+        if (!it) return;
+        const float top = it->y;
+        const float bot = it->y + it->h;
+        if (top < content_scroll_ + 8.0f) content_scroll_ = std::max(0.0f, top - 8.0f);
+        else if (bot > content_scroll_ + kBodyH - 8.0f) content_scroll_ = bot - kBodyH + 8.0f;
+        content_scroll_ = clampf(content_scroll_, 0.0f, content_max_scroll_);
+    };
+
+    if (k_up || k_down) {
+        const int nf = static_cast<int>(focusable.size());
+        fpos = (fpos + (k_down ? 1 : nf - 1)) % nf;
+        hovered_ctrl_ = focusable[static_cast<size_t>(fpos)]->ctrl_index;
+        hovered_id_.clear();
+        ensure_visible(focusable[static_cast<size_t>(fpos)]);
+        return true;
+    }
+
+    auto& c = ctrls[static_cast<size_t>(hovered_ctrl_)];
+    if (k_left || k_right) {
+        if (c.kind == McmKind::Slider) {
+            float cur = static_cast<float>(std::atof(c.value.c_str()));
+            cur = clampf(cur + (k_right ? c.step : -c.step), c.min_val, c.max_val);
+            c.value = mcm_format_number(cur, c.decimals);
+            apply_control(mod, c, false);
+            return true;
+        }
+        if (c.kind == McmKind::Choice && !c.choices.empty()) {
+            int pos = 0;
+            for (int k = 0; k < static_cast<int>(c.choices.size()); ++k) {
+                if (ieq(c.choices[static_cast<size_t>(k)], c.value)) { pos = k; break; }
+            }
+            const int n = static_cast<int>(c.choices.size());
+            pos = (pos + (k_right ? 1 : n - 1)) % n;
+            c.value = c.choices[static_cast<size_t>(pos)];
+            apply_control(mod, c, false);
+            return true;
+        }
+        // On toggles/actions, Left/Right hops between column 0 and column 1 near the same Y.
+        const int cur_col = focusable[static_cast<size_t>(fpos)]->column;
+        const float cur_y = focusable[static_cast<size_t>(fpos)]->y;
+        const int want_col = k_right ? 1 : 0;
+        if (cur_col != want_col) {
+            int best = -1;
+            float best_d = 1e9f;
+            for (int i = 0; i < static_cast<int>(focusable.size()); ++i) {
+                if (focusable[static_cast<size_t>(i)]->column != want_col) continue;
+                const float d = std::fabs(focusable[static_cast<size_t>(i)]->y - cur_y);
+                if (d < best_d) { best_d = d; best = i; }
+            }
+            if (best >= 0) {
+                hovered_ctrl_ = focusable[static_cast<size_t>(best)]->ctrl_index;
+                hovered_id_.clear();
+                ensure_visible(focusable[static_cast<size_t>(best)]);
+            }
+        }
+        return true;
+    }
+
+    if (k_ok) {
+        if (c.kind == McmKind::Toggle) {
+            c.value = parse_bool_val(c.value) ? "0" : "1";
+            apply_control(mod, c, false);
+        } else if (c.kind == McmKind::Choice && c.choices.size() > 1) {
+            int pos = 0;
+            for (int k = 0; k < static_cast<int>(c.choices.size()); ++k) {
+                if (ieq(c.choices[static_cast<size_t>(k)], c.value)) { pos = k; break; }
+            }
+            pos = (pos + 1) % static_cast<int>(c.choices.size());
+            c.value = c.choices[static_cast<size_t>(pos)];
+            apply_control(mod, c, false);
+        } else if (c.kind == McmKind::Action) {
+            apply_control(mod, c, true);
+        } else if (c.kind == McmKind::Hotkey) {
+            capturing_ctrl_ = hovered_ctrl_;
+            capture_pulse_ = 0.0f;
+        } else if (c.kind == McmKind::Color) {
+            open_picker(hovered_ctrl_);
+        }
+        return true;
+    }
+
     return true;
 }
 

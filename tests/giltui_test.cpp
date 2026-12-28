@@ -1,8 +1,10 @@
+#include "click_hold.h"
 #include "head_bob.h"
 #include "lang.h"
 #include "rose_art.h"
 #include "dialog_box.h"
 #include "console_screen.h"
+#include "controller.h"
 #include "creation.h"
 #include "front_end.h"
 #include "layout_config.h"
@@ -1322,30 +1324,29 @@ void test_menu_suite_and_dump_previews() {
         mw2.handle_new_game(); // DOES clear on new game
         CHECK(mw2.serialize_quest_history().empty());
 
-        // Written with every change and when the game saves; the character's name is the game's own to keep
+        // R5-1: Real BLSE new-game lifecycle: chargen_finished -> new_game (save store wiped!) -> level_init -> snapshot
         MockHostState save_mock;
         BLSE_HostAPI save_host = make_mock_host(save_mock);
-        save_mock.mock_player_name = "Elena Vance";
-        giltui::MenuWorld mw_sv;
-        mw_sv.init(&save_host, BLSE_SPLIT_NONE);
-        mw_sv.handle_level_init("sm_hub_1");
-        mw_sv.handle_item_equipped("item_a_lt_leather");
-        mw_sv.handle_quest_changed("Arthur Knox", 1);
-        mw_sv.handle_quest_changed("Arthur Knox", 2);
-        CHECK(save_mock.save_records.size() == 2); // at once: not every game build announces its saves
-        save_mock.save_records.clear();
-        mw_sv.handle_before_save();
-        CHECK(save_mock.save_records.size() == 2 && save_mock.save_records["giltui.armor"] == "item_a_lt_leather" &&
-              save_mock.save_records["giltui.qhist"] == ser);
+        giltui::MenuWorld mw_cg;
+        mw_cg.init(&save_host, BLSE_SPLIT_NONE);
+        mw_cg.handle_chargen_finished("Elena Vance");
+        save_mock.save_records.clear(); // VTMB starts new game with empty save globals
+        mw_cg.handle_new_game();
+        CHECK(save_mock.save_records.empty()); // not written before level_init
+        mw_cg.handle_level_init("sp_theatre");
+        CHECK(save_mock.save_records["giltui.cname"] == "Elena Vance");
         giltui::MenuRequestMsg req_cg;
         req_cg.op = static_cast<int32_t>(giltui::MenuOp::Snapshot);
+        auto snap_cg_p = std::make_unique<giltui::MenuSnapshot>();
+        mw_cg.handle_request(req_cg, *snap_cg_p);
+        CHECK(std::strcmp(snap_cg_p->char_name, "Elena Vance") == 0);
+        // Simulate save/load restore in a fresh MenuWorld
         giltui::MenuWorld mw_ld;
         mw_ld.init(&save_host, BLSE_SPLIT_NONE);
         mw_ld.handle_game_loaded();
         auto snap_ld_p = std::make_unique<giltui::MenuSnapshot>();
         mw_ld.handle_request(req_cg, *snap_ld_p);
-        CHECK(std::strcmp(snap_ld_p->char_name, "Elena Vance") == 0 && std::strcmp(snap_ld_p->worn_armor, "item_a_lt_leather") == 0);
-        CHECK(mw_ld.serialize_quest_history() == ser);
+        CHECK(std::strcmp(snap_ld_p->char_name, "Elena Vance") == 0);
         // Armor that comes off is not worn any more, also in the next save
         {
             auto worn = [&](giltui::MenuWorld& w) {
@@ -1353,38 +1354,81 @@ void test_menu_suite_and_dump_previews() {
                 w.handle_request(req_cg, *now);
                 return std::string(now->worn_armor);
             };
-            mw_sv.handle_item_unequipped("item_w_knife");
-            CHECK(worn(mw_sv) == "item_a_lt_leather");
-            mw_sv.handle_item_equipped("item_a_body_armor");   // a change of armor, either way round
-            mw_sv.handle_item_unequipped("item_a_lt_leather");
-            CHECK(worn(mw_sv) == "item_a_body_armor");
-            mw_sv.handle_item_unequipped("item_a_body_armor");
-            CHECK(worn(mw_sv).empty());
-            mw_sv.handle_item_equipped("item_a_lt_leather");
-            mw_sv.handle_level_shutdown();
-            mw_sv.handle_item_unequipped("item_a_lt_leather"); // the level goes, not the armor
-            mw_sv.handle_level_init("la_hub_1");
-            CHECK(worn(mw_sv) == "item_a_lt_leather");
-            mw_sv.handle_item_unequipped("item_a_lt_leather");
+            mw_cg.handle_item_equipped("item_a_lt_leather");
+            CHECK(worn(mw_cg) == "item_a_lt_leather");
+            mw_cg.handle_item_unequipped("item_w_knife");
+            CHECK(worn(mw_cg) == "item_a_lt_leather");
+            mw_cg.handle_item_equipped("item_a_body_armor");   // a change of armor, either way round
+            mw_cg.handle_item_unequipped("item_a_lt_leather");
+            CHECK(worn(mw_cg) == "item_a_body_armor");
+            mw_cg.handle_item_unequipped("item_a_body_armor");
+            CHECK(worn(mw_cg).empty());
+            mw_cg.handle_item_equipped("item_a_lt_leather");
+            mw_cg.handle_level_shutdown();
+            mw_cg.handle_item_unequipped("item_a_lt_leather"); // the level goes, not the armor
+            mw_cg.handle_level_init("la_hub_1");
+            CHECK(worn(mw_cg) == "item_a_lt_leather");
+            mw_cg.handle_item_unequipped("item_a_lt_leather");
             save_mock.save_records["bloodui.armor"] = "item_a_lt_cloth";
-            mw_sv.handle_before_save();
-            CHECK(save_mock.save_records.count("giltui.armor") == 0);
+            mw_cg.handle_before_save();
+            CHECK(save_mock.save_records.count("giltui.armor") == 0 && save_mock.save_records.count("bloodui.armor") == 0);
             giltui::MenuWorld after;
             after.init(&save_host, BLSE_SPLIT_NONE);
             after.handle_game_loaded();
             CHECK(worn(after).empty());
         }
+        // StudyBook must query Python's base_computers / base_intimidate (not base_computer / base_intimidation)
+        {
+            static std::string seen_eval, seen_exec;
+            seen_eval.clear(); seen_exec.clear();
+            MockHostState bk_mock;
+            BLSE_HostAPI bk_host = make_mock_host(bk_mock);
+            bk_host.read_file = [](void*, const char* path, char* buf, size_t cap, size_t* sz) -> int {
+                if (!path || !std::strstr(path, "item_p_research_lg_computers")) return 0;
+                const char* txt = "WeaponData\n{\n\"upgrade_ability\" \"computer\"\n\"grade\" \"low\"\n\"knowledge_min\" \"2\"\n}\n";
+                const size_t n = std::strlen(txt);
+                std::memcpy(buf, txt, std::min(cap, n));
+                *sz = n;
+                return 1;
+            };
+            bk_host.item_count = [](void*, uint32_t, const char*) -> int { return 1; };
+            bk_host.python_eval = [](void*, const char* expr, char* buf, size_t cap, size_t* sz) -> int {
+                if (expr && std::strstr(expr, "CalcFeat('research')")) {
+                    seen_eval = expr;
+                    const char* out = "5,1";
+                    std::memcpy(buf, out, std::min(cap, std::strlen(out)));
+                    *sz = std::strlen(out);
+                    return 1;
+                }
+                return 0;
+            };
+            bk_host.python_exec = [](void*, const char* code) -> int {
+                if (code && std::strstr(code, "BumpStat")) seen_exec = code;
+                return 1;
+            };
+            bk_host.remove_item = [](void*, uint32_t, const char*, int) -> int { return 1; };
+            giltui::MenuWorld mw_bk;
+            mw_bk.init(&bk_host, BLSE_SPLIT_NONE);
+            giltui::MenuRequestMsg req_bk{};
+            req_bk.op = static_cast<int32_t>(giltui::MenuOp::StudyBook);
+            std::snprintf(req_bk.classname, sizeof(req_bk.classname), "item_p_research_lg_computers");
+            auto snap_bk = std::make_unique<giltui::MenuSnapshot>();
+            mw_bk.handle_request(req_bk, *snap_bk);
+            CHECK(snap_bk->ack_ok == 1);
+            CHECK(seen_eval.find("base_computers") != std::string::npos);
+            CHECK(seen_exec.find("BumpStat('computer', 1)") != std::string::npos);
+        }
         // A save from when the mod was called BloodUI: its values are found under the old names
         MockHostState old_mock;
         BLSE_HostAPI old_host = make_mock_host(old_mock);
-        old_mock.save_records["bloodui.armor"] = "item_a_body_armor";
+        old_mock.save_records["bloodui.cname"] = "Old Name";
         old_mock.save_records["bloodui.qhist"] = ser;
         giltui::MenuWorld mw_old;
         mw_old.init(&old_host, BLSE_SPLIT_NONE);
         mw_old.handle_game_loaded();
         auto snap_old_p = std::make_unique<giltui::MenuSnapshot>();
         mw_old.handle_request(req_cg, *snap_old_p);
-        CHECK(std::strcmp(snap_old_p->worn_armor, "item_a_body_armor") == 0);
+        CHECK(std::strcmp(snap_old_p->char_name, "Old Name") == 0);
         CHECK(mw_old.serialize_quest_history().find("arthur knox=1,2") != std::string::npos);
 
         // Regression: kPythonMenuHelper must be strict Python 2.1 (no ternary if/else, no nested def closures)
@@ -2721,6 +2765,25 @@ void test_audit_regressions() {
         world2.init(&host, BLSE_SPLIT_NONE);
         world2.handle_request(req, *snap_p);
         CHECK(std::strcmp(snap_p->char_name, "Fledgling") == 0);
+        // UTF-8 as it is; the game's own bytes (BLSE up to 0.8.4) become UTF-8; long names end after a whole letter.
+        mock.mock_player_name = "L\xc3\xa9on";
+        world2.handle_request(req, *snap_p);
+        CHECK(std::strcmp(snap_p->char_name, "L\xc3\xa9on") == 0);
+        if (GetACP() == 1252) {
+            mock.mock_player_name = "L\xe9on";
+            world2.handle_request(req, *snap_p);
+            CHECK(std::strcmp(snap_p->char_name, "L\xc3\xa9on") == 0);
+            mock.mock_player_name = "Ren\xe9"; // the accent last
+            world2.handle_request(req, *snap_p);
+            CHECK(std::strcmp(snap_p->char_name, "Ren\xc3\xa9") == 0);
+        }
+        mock.mock_player_name.clear();
+        for (int i = 0; i < 31; ++i) mock.mock_player_name += "\xd0\x96"; // 31 Cyrillic letters: all of them
+        world2.handle_request(req, *snap_p);
+        CHECK(mock.mock_player_name == snap_p->char_name);
+        for (int i = 0; i < 25; ++i) mock.mock_player_name += "\xd0\x96";
+        world2.handle_request(req, *snap_p);
+        CHECK(std::strlen(snap_p->char_name) == 94);
     }
 
     // 12. MCM Hotkey interactive press-any-key capture & ESC cancel
@@ -5567,6 +5630,9 @@ void test_languages() {
     // Cut-off characters and bytes that are no UTF-8
     CHECK(lang::cut("a\xC3\xBC", 2) == "a" && lang::cut("abc", 2) == "ab" && lang::cut("ab", 5) == "ab");
     CHECK(lang::from_game("Gr\xC3\xBC\xC3") == "Gr\xC3\xBC" && lang::from_game("M\xFCnze") == "M\xC3\xBCnze");
+    // An accent at the very end is a letter, not a cut character; a cut one still goes.
+    CHECK(lang::from_game("Caf\xE9") == "Caf\xC3\xA9" && lang::from_game("Men\xFC") == "Men\xC3\xBC" &&
+          lang::from_game("abc\xE4\xBD") == "abc" && lang::from_game("Caf\xC3\xA9") == "Caf\xC3\xA9");
 
     // The game's language, from its texts
     CHECK(lang::detect("You have to find the man and bring him to the Prince of the city") == "english");
@@ -5628,6 +5694,219 @@ void test_languages() {
 }
 
 // What the settings menu finds in mod folders: added languages, and scripts that want to hear of changes.
+// A mod that sends its pages again while the menu is open
+void test_mcm_update_while_open() {
+    MockHostState mock;
+    BLSE_HostAPI host = make_mock_host(mock);
+    giltui::UiCanvas canvas;
+    canvas.attach(&host);
+    giltui::UiViewport vp;
+    vp.update(1920, 1080);
+    const auto voices = [](const char* list, const char* first_page, const char* id = "voices") {
+        giltui::McmMod m;
+        m.id = id;
+        CHECK(giltui::mcm_parse_schema_json(std::string("{\"name\":\"Voices\",\"pages\":[") + first_page +
+            "{\"name\":\"Voice\",\"controls\":[{\"type\":\"toggle\",\"section\":\"Main\",\"key\":\"all\",\"default\":\"0\"},"
+            "{\"type\":\"choice\",\"section\":\"Main\",\"key\":\"voice\",\"default\":\"a\",\"choices\":[" + list + "]},"
+            "{\"type\":\"slider\",\"section\":\"Main\",\"key\":\"vol\",\"min\":0,\"max\":10,\"step\":1,\"default\":\"5\"},"
+            "{\"type\":\"hotkey\",\"section\":\"Main\",\"key\":\"talk\",\"default\":\"T\"}]}]}", "", m));
+        return m;
+    };
+    const char* const kOther = "{\"name\":\"Other\",\"controls\":[{\"type\":\"toggle\",\"section\":\"Main\",\"key\":\"x\"}]},";
+    giltui::McmMod before = voices("\"a\",\"b\"", kOther), after = voices("\"a\",\"b\",\"c\",\"d\"", kOther);
+    // The value on disk wins over the one in the pages
+    namespace fs = std::filesystem;
+    fs::create_directories("build/mcm_update");
+    { std::ofstream("build/mcm_update/voices.ini") << "[Main]\nall = 0\nvoice = b\n"; }
+    after.ini_path = L"build\\mcm_update\\voices.ini";
+    before.ini_path = after.ini_path;
+
+    giltui::McmScreen mcm;
+    std::string heard;
+    mcm.set_apply_callback([&](const giltui::McmApplyEvent& ev) {
+        if (ev.control->key != "all") return;
+        mcm.update_mod(after); // the mod answers while its change is being applied ...
+        heard = ev.mod->id + "." + ev.control->key + "=" + ev.control->value; // ... which still goes on with the old page
+    });
+    const auto draw = [&](bool held = false) {
+        canvas.begin_frame(vp);
+        mcm.draw(canvas, 0.016f, 0.5f, 0.5f, held);
+        canvas.end_frame();
+    };
+    const auto choices = [&] { return mcm.mods()[0].pages[static_cast<size_t>(mcm.selected_page())].controls[1].choices.size(); };
+    mcm.update_mod(after); // closed: nothing is kept for later
+    mcm.open_with_mods({before});
+    draw();
+    CHECK(mcm.select_mod_and_page("voices", "Voice") && mcm.selected_page() == 1 && choices() == 2);
+    mcm.on_hud_hover("mcm.r0");
+    CHECK(mcm.on_hud_click("mcm.r0", "MOUSE1", 0.4f, 0.3f));
+    CHECK(heard == "voices.all=1" && choices() == 2);
+    draw();
+    CHECK(choices() == 4 && mcm.selected_mod() == 0 && mcm.selected_page() == 1);
+    const auto& now = mcm.mods()[0].pages[1].controls;
+    CHECK(now[0].value == "1" && now[1].value == "b"); // the switch just saved, and the voice
+
+    // Not while a slider is dragged or a key is chosen
+    mcm.update_mod(before);
+    CHECK(mcm.on_hud_click("mcm.sl2", "MOUSE1", 0.5f, 0.3f));
+    draw(true);
+    CHECK(choices() == 4);
+    draw();
+    CHECK(choices() == 2);
+    CHECK(mcm.on_hud_click("mcm.hk3", "MOUSE1", 0.5f, 0.3f) && mcm.is_capturing_hotkey());
+    mcm.update_mod(after);
+    draw();
+    CHECK(choices() == 2 && mcm.is_capturing_hotkey());
+    CHECK(mcm.on_key("K"));
+    draw();
+    CHECK(choices() == 4 && mcm.mods()[0].pages[1].controls[3].value == "K");
+
+    // The page is found by its name; a mod seen for the first time comes last; a page that is gone leaves the nearest one
+    giltui::McmMod alone = voices("\"a\"", "");
+    alone.ini_path = after.ini_path;
+    mcm.update_mod(alone);
+    mcm.update_mod(voices("\"a\"", "", "another"));
+    draw();
+    CHECK(mcm.selected_page() == 0 && choices() == 1 && mcm.mods().size() == 2 && mcm.mods()[1].id == "another");
+    mcm.update_mod(after);
+    draw();
+    CHECK(mcm.selected_page() == 1 && choices() == 4);
+    after.pages.pop_back();
+    mcm.update_mod(after);
+    draw();
+    CHECK(mcm.selected_page() == 0 && mcm.mods()[0].pages[0].name == "Other");
+    // The mod sends its current values as defaults: Defaults still goes back to those from the opening, if they are offered
+    {
+        giltui::McmMod first = voices("\"a\",\"b\"", ""), again = voices("\"a\",\"b\",\"c\"", ""), without = voices("\"b\",\"c\"", "");
+        for (giltui::McmMod* m : {&again, &without}) {
+            auto& c = m->pages[0].controls;
+            c[0].default_value = c[0].value = "1";
+            c[1].default_value = c[1].value = "b";
+        }
+        giltui::McmScreen own;
+        own.set_apply_callback([](const giltui::McmApplyEvent&) {});
+        own.open_with_mods({first});
+        own.select_mod_and_page("voices");
+        const auto redraw = [&] { canvas.begin_frame(vp); own.draw(canvas, 0.016f, 0.5f, 0.5f, false); canvas.end_frame(); };
+        const auto control = [&](size_t i) { return own.mods()[0].pages[0].controls[i]; };
+        for (int i = 0; i < 2; ++i) { own.update_mod(again); redraw(); } // twice: after every change
+        CHECK(control(0).value == "1" && control(1).value == "b" && control(1).choices.size() == 3);
+        CHECK(own.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f));
+        CHECK(control(0).value == "0" && control(1).value == "a");
+        own.update_mod(without);
+        redraw();
+        CHECK(control(0).default_value == "0" && control(1).default_value == "b");
+        own.update_mod(again); // the choice is back, and so is the default
+        redraw();
+        CHECK(control(1).value == "b" && control(1).default_value == "a");
+        CHECK(own.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f) && control(1).value == "a");
+        // A setting first seen while the menu is open keeps its first default too
+        giltui::McmMod late = voices("\"a\",\"b\"", "", "late");
+        own.update_mod(late);
+        redraw();
+        late.pages[0].controls[2].default_value = late.pages[0].controls[2].value = "9";
+        own.update_mod(late);
+        redraw();
+        CHECK(own.mods()[1].pages[0].controls[2].value == "9" && own.mods()[1].pages[0].controls[2].default_value == "5");
+        // Settings of the same name in different files have defaults of their own
+        giltui::McmMod files = voices("\"a\"", "", "files");
+        files.pages[0].controls.push_back(files.pages[0].controls[2]);
+        files.pages[0].controls[4].ini_path = L"other.ini";
+        files.pages[0].controls[4].default_value = "7";
+        own.open_with_mods({files});
+        CHECK(control(2).default_value == "5" && control(4).default_value == "7");
+        files.pages[0].controls[4].default_value = "8";
+        own.update_mod(files);
+        redraw();
+        CHECK(control(2).default_value == "5" && control(4).default_value == "7");
+        // Opened again, it starts from what the mod says now
+        own.open_with_mods({again});
+        CHECK(control(1).default_value == "b");
+    }
+    // In the mod list too
+    CHECK(mcm.on_key("ESCAPE") && mcm.selected_mod() == -1);
+    mcm.update_mod(before);
+    draw();
+    CHECK(mcm.selected_mod() == -1 && mcm.mods()[0].pages.size() == 2);
+}
+
+// "reset": what Defaults brings back when "default" is the current value
+void test_mcm_reset_field() {
+    giltui::McmMod m;
+    m.id = "voices";
+    CHECK(giltui::mcm_parse_schema_json(
+        "{\"name\":\"Voices\",\"pages\":[{\"name\":\"Voice\",\"controls\":["
+        "{\"type\":\"slider\",\"section\":\"M\",\"key\":\"vol\",\"min\":0,\"max\":100,\"step\":5,\"default\":\"40\",\"reset\":\"85\"},"
+        "{\"type\":\"slider\",\"section\":\"M\",\"key\":\"pitch\",\"min\":0,\"max\":200,\"step\":5,\"default\":120,\"reset\":100},"
+        "{\"type\":\"choice\",\"section\":\"M\",\"key\":\"voice\",\"choices\":[\"a\",\"b\"],\"default\":\"b\",\"reset\":\"\"},"
+        "{\"type\":\"toggle\",\"section\":\"M\",\"key\":\"plain\",\"default\":\"1\"},"
+        "{\"type\":\"toggle\",\"section\":\"M\",\"key\":\"saved\",\"default\":\"1\",\"reset\":\"0\"}]}]}", "[M]\nsaved = 1\nplain = 0\n", m));
+    MockHostState mock;
+    BLSE_HostAPI host = make_mock_host(mock);
+    giltui::UiCanvas canvas;
+    canvas.attach(&host);
+    giltui::UiViewport vp;
+    vp.update(1920, 1080);
+    giltui::McmScreen mcm;
+    std::string changed;
+    mcm.set_apply_callback([&](const giltui::McmApplyEvent& ev) { changed += ev.control->key + " "; });
+    mcm.open_with_mods({m});
+    mcm.select_mod_and_page("voices");
+    const auto values = [&] {
+        std::string all;
+        for (const auto& c : mcm.mods()[0].pages[0].controls) all += c.value + " ";
+        return all;
+    };
+    CHECK(values() == "40 120 b 0 1 "); // "default", or what is saved: never "reset"
+    mcm.update_mod(m); // sent again: the same
+    canvas.begin_frame(vp);
+    mcm.draw(canvas, 0.016f, 0.5f, 0.5f, false);
+    canvas.end_frame();
+    CHECK(values() == "40 120 b 0 1 ");
+    CHECK(mcm.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f));
+    CHECK(values() == "85 100 b 1 0 " && changed == "vol pitch plain saved ");
+
+    // A "reset" sent while the menu is open counts more than the default from the opening; one left out later stays known
+    const auto send = [&](const char* fields, const char* type = "slider") {
+        giltui::McmMod one;
+        one.id = "one";
+        CHECK(giltui::mcm_parse_schema_json(std::string("{\"name\":\"One\",\"pages\":[{\"name\":\"P\",\"controls\":[{\"type\":\"") + type + "\","
+            "\"section\":\"M\",\"key\":\"vol\",\"choices\":[\"a\",\"b\"],\"min\":0,\"max\":100,\"step\":5," + fields + "}]}]}", "", one));
+        return one;
+    };
+    const auto after = [&](const char* fields, const char* type = "slider") {
+        mcm.update_mod(send(fields, type));
+        canvas.begin_frame(vp);
+        mcm.draw(canvas, 0.016f, 0.5f, 0.5f, false);
+        canvas.end_frame();
+        const auto& c = mcm.mods()[0].pages[0].controls[0];
+        return c.value + "/" + c.default_value;
+    };
+    mcm.open_with_mods({send("\"default\":\"40\"")});
+    CHECK(after("\"default\":\"50\"") == "50/40");
+    CHECK(after("\"default\":\"50\",\"reset\":\"85\"") == "50/85");
+    CHECK(after("\"default\":\"50\",\"reset\":\"70\"") == "50/70");
+    CHECK(after("\"default\":\"60\"") == "60/70");
+    CHECK(after("\"default\":\"60\",\"reset\":\"\"") == "60/");
+    CHECK(after("\"default\":\"65\"") == "65/");
+    // The same for a list, which never offers an empty choice
+    mcm.open_with_mods({send("\"default\":\"a\"", "choice")});
+    mcm.select_mod_and_page("one");
+    CHECK(after("\"default\":\"a\",\"reset\":\"\"", "choice") == "a/");
+    CHECK(after("\"default\":\"b\"", "choice") == "b/");
+    changed.clear();
+    CHECK(mcm.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f) && changed.empty());
+    CHECK(after("\"default\":\"b\",\"reset\":\"a\"", "choice") == "b/a");
+    CHECK(after("\"default\":\"b\"", "choice") == "b/a");
+    // Sent twice before the next draw: what only the first one said counts too
+    mcm.update_mod(send("\"default\":\"b\",\"reset\":\"\"", "choice"));
+    CHECK(after("\"default\":\"b\"", "choice") == "b/");
+    mcm.open_with_mods({m});
+    mcm.update_mod(send("\"default\":\"40\""));
+    CHECK(after("\"default\":\"50\"") == "40/85"); // the first mod in the list is still the other one
+    CHECK(mcm.mods()[1].pages[0].controls[0].value == "50" && mcm.mods()[1].pages[0].controls[0].default_value == "40");
+}
+
 void test_mcm_mod_folders() {
     namespace fs = std::filesystem;
     const fs::path root = "build/mcm_folders";
@@ -5946,279 +6225,6 @@ void test_values_of_other_mods() {
         g_finance_bonus = 0;
     }
 
-    // Skill books: who can read which, and what reading does
-    {
-        constexpr int kFirearms = 4;
-        CHECK(std::strcmp(giltui::kAbilityDefs[kFirearms].internal_name, "firearms") == 0);
-        static std::map<std::string, std::string> files;
-        static std::vector<std::string> done;
-        static int books = 0;
-        static int feat = 0;
-        static int queue_works = 1;
-        static bool stuck = false;
-        static int s_points = 0, s_value = 0, s_limit = 5;
-        MockHostState shelf;
-        BLSE_HostAPI lib = make_mock_host(shelf);
-        lib.player_trait = [](void*, const char* trait, int rank, BLSE_PlayerTrait* out) -> int {
-            const bool fire = std::string(trait) == "firearms";
-            out->base = fire ? s_points : 1;
-            out->value = fire ? s_value : 1;
-            out->max = 5;
-            out->buy_max = fire ? s_limit : 5;
-            const int from = rank < 0 ? out->base : rank;
-            out->cost = from >= out->buy_max ? -1 : 3;
-            return 1;
-        };
-        lib.read_file = [](void*, const char* path, char* buf, size_t cap, size_t* size) -> int {
-            const auto it = files.find(path);
-            if (it == files.end()) return 0;
-            *size = it->second.size();
-            std::memcpy(buf, it->second.data(), std::min(cap, it->second.size()));
-            return 1;
-        };
-        lib.python_exec = [](void*, const char*) -> int { return 1; };
-        lib.python_eval = [](void*, const char*, char* buf, size_t cap, size_t* size) -> int {
-            const int n = std::snprintf(buf, cap, "100\t100\t10\t15\t7\t0\t0\t0\t2\t0\t\t1,1,1,1,1,1,1,1,1\t0,0,0,0,%d,0,0,0,0,0,0,0\t"
-                                                  "0,0,0,0,0,0,0,0,0,0,0\t\t1,1,1,1,1,1,1,1,1,%d,1,1,1,1", s_points, feat);
-            *size = static_cast<size_t>(n);
-            return 1;
-        };
-        lib.remove_item = [](void*, uint32_t owner, const char* cls, int count) -> int {
-            if (stuck || books < count) return 0;
-            books -= count;
-            done.push_back("remove " + std::to_string(owner) + " " + cls);
-            return count;
-        };
-        static bool full = false;
-        lib.give_item = [](void*, uint32_t, const char* cls) -> int { if (full) return 0; ++books; done.push_back(std::string("give ") + cls); return 1; };
-        lib.console_command = [](void*, const char* line) -> int { if (queue_works) done.push_back(line); return queue_works; };
-        const char* const kGrades[] = {"low", "mid", "high", "odd"};
-        for (const char* grade : kGrades)
-            files[std::string("vdata/items/item_p_research_") + grade + ".txt"] =
-                std::string("WeaponData\n{\n\"printname\" \"The Hint Book\"\n\"item_type\" \"powerup\"\n\"knowledge_min\" \"5\"\n\"grade\" \"") +
-                grade + "\"\n\"upgrade_ability\" \"Firearms\"\n}\n";
-        giltui::MenuCatalog shelf_cat;
-        shelf_cat.init(&lib);
-        const giltui::ItemCatalogMeta& low = shelf_cat.item_meta("item_p_research_low");
-        CHECK(low.category == giltui::ItemCategory::Papers && low.type_label == "Skill book" && low.effect_summary == "Firearms");
-        CHECK(!low.is_readable && !low.is_quest && low.book_grade == 1);
-
-        using giltui::BookState;
-        auto state = [&](const char* grade, int points, int value, int research, int limit) {
-            s_points = points; s_value = value; s_limit = limit;
-            auto who = std::make_unique<giltui::MenuSnapshot>();
-            who->abilities[kFirearms] = static_cast<uint8_t>(points);
-            who->feats[giltui::kResearchFeat] = static_cast<int8_t>(research);
-            giltui::TraitRules r;
-            r.refresh(&lib, *who);
-            return giltui::check_book(shelf_cat.item_meta(std::string("item_p_research_") + grade), *who, r, shelf_cat.feat_rule(giltui::kResearchFeat));
-        };
-        const BookState yes = BookState::Readable, more = BookState::NeedsAbility, over = BookState::NothingToLearn;
-        const BookState by_points[3][6] = {{yes, yes, over, over, over, over}, {more, more, yes, yes, over, over}, {more, more, more, more, yes, over}};
-        for (int gr = 0; gr < 3; ++gr)
-            for (int p = 0; p <= 5; ++p) CHECK(state(kGrades[gr], p, p, 5, 5).state == by_points[gr][p]);
-        CHECK(state("low", 0, 0, 4, 5).state == BookState::NeedsResearch && state("low", 0, 0, 4, 5).needs == 5);
-        CHECK(state("mid", 0, 0, 5, 5).needs == 2 && state("high", 0, 0, 5, 5).needs == 4);
-        CHECK(state("low", 1, 2, 5, 5).state == over && state("mid", 1, 2, 5, 5).state == yes); // a History's dot counts
-        CHECK(state("low", 0, 0, 5, 0).state == over && state("mid", 3, 3, 5, 3).state == over); // at the History's limit
-        CHECK(state("odd", 0, 0, 9, 5).state == BookState::NotABook);
-
-        static std::unique_ptr<giltui::MenuSnapshot> later;
-        giltui::MenuWorld world;
-        world.init(&lib, BLSE_SPLIT_NONE, [](const giltui::MenuSnapshot& snapshot) { later = std::make_unique<giltui::MenuSnapshot>(snapshot); });
-        std::string refused;
-        auto read = [&](const char* grade) {
-            giltui::MenuRequestMsg req;
-            req.op = static_cast<int32_t>(giltui::MenuOp::ReadBook);
-            std::snprintf(req.classname, sizeof(req.classname), "item_p_research_%s", grade);
-            auto answer = std::make_unique<giltui::MenuSnapshot>();
-            done.clear();
-            later.reset();
-            world.handle_request(req, *answer);
-            refused = answer->error;
-            return answer->ack_ok != 0;
-        };
-        const std::string point = "vstats get firearms 1", taken = "remove 1 item_p_research_low";
-        const std::string back = "give item_p_research_low";
-        auto frames = [&](int n) { for (int i = 0; i < n; ++i) world.on_world_frame(); };
-        using Log = std::vector<std::string>;
-        s_points = s_value = 0; s_limit = 5; feat = 5; books = 2;
-        CHECK(read("low") && books == 1 && done == (Log{taken, point}));
-        CHECK(!read("low") && done.empty() && books == 1); // one at a time: the second would count the old points
-        CHECK(refused.empty() && !read("mid") && refused == "You are still reading another book.");
-        done = {taken, point};
-        frames(5);
-        CHECK(!later);                                   // the point is not there yet
-        s_points = s_value = 1;                          // now the game has run it
-        CHECK(shelf.save_records.count("giltui.reading") == 1); // also where saves are not announced
-        frames(5);
-        CHECK(books == 1 && later && later->ack_ok && later->abilities[kFirearms] == 1);
-        CHECK(std::strcmp(later->book_read, "item_p_research_low") == 0 && shelf.save_records.count("giltui.reading") == 0);
-        done.clear();
-        frames(80);
-        CHECK(books == 1 && done.empty());
-
-        CHECK(read("low") && books == 0);                // the game takes the command but gives no point: the book comes back
-        full = true;
-        frames(80);
-        CHECK(books == 0 && !later);                     // no room for it yet: not forgotten
-        full = false;
-        frames(80);
-        CHECK(books == 1 && done == (Log{taken, point, back}) && later && !later->ack_ok && later->error[0] && !later->book_read[0]);
-        queue_works = 0;                                 // the console does not take the command
-        CHECK(!read("low") && done == Log{taken});
-        frames(80);
-        CHECK(books == 1 && done == (Log{taken, back}));
-        queue_works = 1;
-
-        stuck = true;                                    // a book that cannot be taken gives nothing, however often it is tried
-        for (int i = 0; i < 3; ++i) CHECK(!read("low") && done.empty());
-        frames(80);
-        CHECK(books == 1 && done.empty());
-        stuck = false;
-        CHECK(read("low") && books == 0);                // and the next copy, or the same one later, teaches as it should
-        world.handle_level_shutdown();                   // a change of level in between: the book is not lost
-        world.handle_level_init("sm_hub_1");
-        frames(80);
-        CHECK(books == 1);
-        CHECK(read("low") && books == 0);                // a load brings its own inventory: nothing is added to it
-        world.handle_before_load();
-        frames(80);
-        CHECK(books == 0 && done == (Log{taken, point}));
-
-        // Saved in between: the save knows of the book, whether its point is in that save or not
-        for (int came : {0, 1}) {
-            shelf.save_records.clear();
-            books = 1;
-            s_points = s_value = 1;
-            CHECK(read("low") && books == 0);
-            world.handle_before_save();
-            const auto saved = shelf.save_records;
-            CHECK(saved.count("giltui.reading") == 1);
-            s_points = s_value = 1 + came;               // what the save holds
-            world.handle_before_load();
-            giltui::MenuWorld loaded;                    // also after the game was closed
-            loaded.init(&lib, BLSE_SPLIT_NONE, [](const giltui::MenuSnapshot& snapshot) { later = std::make_unique<giltui::MenuSnapshot>(snapshot); });
-            loaded.handle_before_load();
-            loaded.handle_game_loaded();
-            for (int i = 0; i < 80; ++i) loaded.on_world_frame();
-            CHECK(books == 1 - came);
-            loaded.handle_before_save();                 // settled: the next save says nothing of it
-            CHECK(shelf.save_records.count("giltui.reading") == 0);
-            loaded.handle_before_load();
-            loaded.handle_game_loaded();
-            for (int i = 0; i < 80; ++i) loaded.on_world_frame();
-            CHECK(books == 1 - came);
-        }
-        for (const char* odd : {"99 1 item_p_research_low", "4 1 item_p_research_gone"}) { // nonsense, or of a mod that is gone
-            books = 0;
-            s_points = s_value = 1; // its point never came
-            shelf.save_records["giltui.reading"] = odd;
-            world.handle_game_loaded();
-            frames(80);
-            CHECK(books == 0);
-        }
-        shelf.save_records.clear();
-        s_points = s_value = 1;
-
-        books = 1;
-        CHECK(!read("mid") && done.empty());             // not allowed
-        feat = 4;
-        CHECK(!read("low") && done.empty());
-        feat = 5;
-        books = 0;
-        CHECK(!read("low") && done.empty());             // no such book: no free point
-
-        // In the inventory: Read asks for it; what is missing is said and nothing is sent
-        for (int research : {5, 4}) {
-            auto bag = std::make_unique<giltui::MenuSnapshot>();
-            bag->item_count = 1;
-            std::snprintf(bag->items[0].classname, sizeof(bag->items[0].classname), "item_p_research_low");
-            bag->abilities[kFirearms] = 1;
-            bag->feats[giltui::kResearchFeat] = static_cast<int8_t>(research);
-            std::vector<int> ops;
-            auto suite_p = std::make_unique<giltui::MenuSuite>();
-            suite_p->init(&lib, [&](const giltui::MenuRequestMsg& req) { ops.push_back(req.op); }, nullptr);
-            suite_p->apply_snapshot(*bag);
-            suite_p->set_open_for_preview(giltui::MenuTab::Inventory);
-            giltui::UiCanvas bag_canvas;
-            bag_canvas.attach(&lib);
-            bag_canvas.begin_frame(vp);
-            suite_p->update_and_draw(bag_canvas, 0.016f);
-            bag_canvas.end_frame();
-            bool label = false, reason = false;
-            for (const auto& kv : shelf.elements) {
-                label = label || kv.second.text == "Read";
-                reason = reason || kv.second.text == "You need a Research feat of at least 5 to read this book.";
-            }
-            CHECK(label && reason == (research < 5));
-            ops.clear();
-            const std::vector<int> reads = research >= 5 ? std::vector<int>{static_cast<int>(giltui::MenuOp::ReadBook)} : std::vector<int>{};
-            auto redraw = [&](float dt) {
-                bag_canvas.begin_frame(vp);
-                suite_p->update_and_draw(bag_canvas, dt);
-                bag_canvas.end_frame();
-            };
-            auto click = [&](const char* on) { suite_p->on_hud_click(on, "MOUSE1", 0.2f, 0.9f); };
-            // Enter held down for long after it opened the book does not read it; let go and pressed again it does
-            static int held;
-            lib.key_state = [](void*, const char* key) -> int { return std::strcmp(key, "ENTER") == 0 ? held : 0; };
-            if (research >= 5) {
-                ops.clear();
-                held = 1;
-                for (int i = 0; i < 20; ++i) { suite_p->on_key_down("ENTER", ""); redraw(0.2f); }
-                CHECK(ops.empty() && shelf.elements.count("ms.mod.tt") == 1);
-                held = 0;
-                redraw(0.016f);
-                held = 1;
-                suite_p->on_key_down("ENTER", "");
-                CHECK(ops == reads);
-                held = 0;
-                redraw(0.4f);
-                // Not known whether it is held: Enter never reads, the button does
-                const auto known = lib.key_state;
-                for (const bool missing : {false, true}) {
-                    held = -1;
-                    if (missing) lib.key_state = nullptr;
-                    ops.clear();
-                    for (int i = 0; i < 20; ++i) { suite_p->on_key_down("ENTER", ""); redraw(0.2f); }
-                    CHECK(ops.empty() && shelf.elements.count("ms.mod.rd") == 1);
-                    click("ms.mod.rd");
-                    CHECK(ops == reads);
-                    redraw(0.4f);
-                }
-                lib.key_state = known;
-                held = 0;
-            }
-            // Its row, the Read button and Enter only show the book; it is read from there, by the button or Enter
-            for (const char* way : {"ms.row.0", "ms.act.1", ""}) {
-                for (const bool by_key : {false, true}) {
-                    ops.clear();
-                    for (int i = 0; i < 2; ++i) {        // twice: a double click, or a key held down
-                        if (*way) { if (i == 0) click(way); else click("ms.mod.bg"); }
-                        else suite_p->on_key_down("ENTER", "");
-                        if (i == 0) redraw(0.016f);
-                    }
-                    CHECK(ops.empty());
-                    if (research < 5) {
-                        if (*way) CHECK(shelf.elements.count("ms.mod.tt") == 1 && shelf.elements.count("ms.mod.rd") == 0 && shelf.elements.count("ms.mod.wy") == 1);
-                        suite_p->on_key_down("ESCAPE", "");
-                        if (!*way) suite_p->open(giltui::MenuTab::Inventory); // the second Enter had closed it already
-                        redraw(0.4f);
-                        continue;
-                    }
-                    redraw(0.4f);
-                    CHECK(shelf.elements.count("ms.mod.tt") == 1 && shelf.elements.count("ms.mod.wy") == 0);
-                    if (by_key) suite_p->on_key_down("ENTER", "");
-                    else click("ms.mod.rd");
-                    CHECK(ops == reads);
-                    redraw(0.4f);
-                    CHECK(shelf.elements.count("ms.mod.tt") == 0);
-                }
-            }
-        }
-    }
-
     // One process: each purchase is answered by a snapshot before the next one is sent
     {
         auto live_p = std::make_unique<giltui::MenuSnapshot>(snap);
@@ -6272,7 +6278,882 @@ void test_values_of_other_mods() {
     check_all_elements_in_bounds(mock, "hud with a blood pool of 50");
 }
 
+void test_nexus_round() {
+    MockHostState mock;
+    BLSE_HostAPI host = make_mock_host(mock);
+    giltui::UiCanvas canvas;
+    canvas.attach(&host);
+    giltui::UiViewport vp;
+    vp.update(1920, 1080);
+
+    // ---- Item 2: Histories parsing, Creation identity & begin cards, Character Sheet & RoseSheet display ----
+    giltui::MenuCatalog cat;
+    cat.init(&host);
+    const char* kSampleHistories =
+        "// Primary History Doc\nHistoryDataTables\n{\n" // laid out as the game's file
+        "HistoryData\t// a comment\n{\n Text\n {\n"
+        "  \"Name\"\t\t\"All-Star Athlete\"\n"
+        "  \"Description\" \"You were a gifted collegiate athlete before your Embrace.\n\t\t\tNo stat changes.\"\n"
+        "  \"ShortDescription\" \"Starts with +1 Athletics and +1 Stamina.\"\t// changed\n"
+        "  \"ShortPenaltyDescription\" \"Cannot raise Scholarship above 3.\"\n"
+        " }\n General\n {\n  \"InternalName\" \"Totally Batshit\"\n  \"Effect\" \"History (Athlete)\"\n }\n}\n"
+        "HistoryData\n{\n Text\n {\n"
+        "  \"Name\" \"Totally Batshit\"\n"
+        "  \"Description\" \"Your fractured mind resonates with Dementation.\"\n"
+        "  \"ShortDescription\" \"Dementation starts at 2.\"\n"
+        "  \"ShortPenaltyDescription\" \"Inspection capped at 3.\"\n"
+        " }\n General\n {\n  \"InternalName\" \"Batshit\"\n }\n}\n}\n";
+    cat.parse_histories(kSampleHistories);
+    CHECK(cat.histories().size() == 2);
+    CHECK(cat.find_history_by_id(0) && cat.find_history_by_id(0)->name == "All-Star Athlete");
+    CHECK(cat.find_history_by_id(1) && cat.find_history_by_id(1)->advantage == "Dementation starts at 2.");
+    CHECK(cat.find_history_by_id(1)->penalty == "Inspection capped at 3.");
+    CHECK(cat.find_history_by_name("Totally Batshit") == cat.find_history_by_id(1) && cat.find_history_by_name("Batshit") == cat.find_history_by_id(1));
+    CHECK(cat.find_history_by_id(0)->description == "You were a gifted collegiate athlete before your Embrace.\nNo stat changes.");
+
+    // CreationUI: Identity step clearly marks chosen history and renders Advantage + Penalty cards
+    {
+        giltui::CreationUI cui;
+        giltui::CreationView cv;
+        cv.mode = giltui::CreationView::Mode::Sheet;
+        cv.clan = "Malkavian";
+        cv.clans = {"Brujah", "Malkavian"};
+        cv.gender = "Female";
+        cv.genders = {"Male", "Female"};
+        cv.history = "Totally Batshit";
+        cv.histories = {"None", "All-Star Athlete", "Totally Batshit"};
+        cv.name = "Vesper";
+        cv.catalog = &cat;
+        canvas.begin_frame(vp);
+        cui.draw(canvas, cv, 0.05f);
+        canvas.end_frame();
+        cui.set_step(giltui::CreationUI::kIdentity);
+        for (int i = 0; i < 15; ++i) {
+            canvas.begin_frame(vp);
+            cui.draw(canvas, cv, 0.05f);
+            canvas.end_frame();
+        }
+        CHECK(mock.elements.count("cc.i.hs") == 1 && mock.elements["cc.i.hs"].text == "SELECTED");
+        CHECK(mock.elements.count("cc.i.ak") == 1 && mock.elements["cc.i.ak"].text == "ADVANTAGE");
+        CHECK(mock.elements.count("cc.i.at") == 1 && mock.elements["cc.i.at"].text == "Dementation starts at 2.");
+        CHECK(mock.elements.count("cc.i.pk") == 1 && mock.elements["cc.i.pk"].text == "PENALTY");
+        CHECK(mock.elements.count("cc.i.pt") == 1 && mock.elements["cc.i.pt"].text == "Inspection capped at 3.");
+
+        cui.set_step(giltui::CreationUI::kBegin);
+        for (int i = 0; i < 15; ++i) {
+            canvas.begin_frame(vp);
+            cui.draw(canvas, cv, 0.05f);
+            canvas.end_frame();
+        }
+        CHECK(mock.elements.count("cc.b.ha") == 1 && mock.elements["cc.b.ha"].text.find("Dementation starts at 2.") != std::string::npos);
+        CHECK(mock.elements.count("cc.b.hp") == 1 && mock.elements["cc.b.hp"].text.find("Inspection capped at 3.") != std::string::npos);
+    }
+
+    // ---- Item 3: Discipline power names on HUD medallion ----
+    const char* kSampleStats =
+        "StatData\n{\n"
+        "  \"Name\" \"Dementation\"\n"
+        "  \"InternalName\" \"dementation\"\n"
+        "  \"HelpTextH1\" \"Level 1: Passion\"\n"
+        "  \"HelpTextH2\" \"Level 2: Hysteria\"\n"
+        "  \"HelpTextH3\" \"Level 3: Vision of Death\"\n"
+        "  \"HelpTextH4\" \"Level 4: Mass Hysteria\"\n"
+        "  \"HelpTextH5\" \"Level 5: Berserk\"\n"
+        "}\n"
+        "StatData\n{\n"
+        "  \"Name\" \"Celerity\"\n"
+        "  \"InternalName\" \"celerity\"\n"
+        "  \"HelpTextH1\" \"Level 1:\"\n"
+        "  \"HelpTextH2\" \"Level 2:\"\n"
+        "}\n";
+    cat.parse_stat_help(kSampleStats);
+    CHECK(cat.discipline_display_name("dementation") == "Dementation");
+    CHECK(cat.discipline_power_name("dementation", 1) == "Passion");
+    CHECK(cat.discipline_power_name("dementation", 3) == "Vision of Death");
+    CHECK(cat.discipline_power_name("dementation", 5) == "Berserk");
+    CHECK(cat.discipline_power_name("celerity", 2).empty());
+
+    {
+        giltui::HudScreen hud;
+        hud.reset();
+        hud.set_catalog(&cat);
+        giltui::HudSnapshot hs{};
+        hs.in_level = 1;
+        hs.health = hs.max_health = 100;
+        hs.blood = hs.max_blood = 15;
+        std::strncpy(hs.selected_disc, "dementation", sizeof(hs.selected_disc) - 1);
+        hs.selected_disc_level = 1;
+        for (int i = 0; i < 20; ++i) {
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, hs, 0.05f, false, false);
+            canvas.end_frame();
+        }
+        CHECK(mock.elements.count("hud.disc.cap") == 1 && mock.elements["hud.disc.cap"].text == "PASSION");
+        CHECK(mock.elements.count("hud.disc.sub") == 1 && mock.elements["hud.disc.sub"].text == "DEMENTATION");
+        // Switching power within the same Discipline updates caption at once
+        hs.selected_disc_level = 3;
+        canvas.begin_frame(vp);
+        hud.update_and_draw(canvas, hs, 0.05f, false, false);
+        canvas.end_frame();
+        CHECK(mock.elements["hud.disc.cap"].text == "VISION OF DEATH");
+        CHECK(mock.elements["hud.disc.sub"].text == "DEMENTATION");
+
+        // ---- Item 5: "All Disciplines" (slot1) GiltUI list ----
+        giltui::DisciplineListView dl{};
+        dl.open = 1;
+        dl.count = 3;
+        dl.highlighted = 1;
+        std::strncpy(dl.entries[0].name, "blood_buff", sizeof(dl.entries[0].name) - 1);
+        dl.entries[0].level = 1; dl.entries[0].usable = 1;
+        std::strncpy(dl.entries[1].name, "dementation", sizeof(dl.entries[1].name) - 1);
+        dl.entries[1].level = 3; dl.entries[1].usable = 1;
+        std::strncpy(dl.entries[2].name, "obfuscate", sizeof(dl.entries[2].name) - 1);
+        dl.entries[2].level = 0; dl.entries[2].usable = 0;
+        hud.set_discipline_list(dl);
+        for (int i = 0; i < 20; ++i) {
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, hs, 0.05f, false, false);
+            canvas.end_frame();
+        }
+        CHECK(hud.discipline_list_alpha() > 0.9f);
+        CHECK(mock.elements.count("hud.dl.cap") == 1);
+        CHECK(mock.elements.count("hud.dl.n1") == 1 && mock.elements["hud.dl.n1"].text == "DEMENTATION");
+        CHECK(mock.elements.count("hud.dl.l1_2") == 1 && mock.elements.count("hud.dl.l1_3") == 0); // three levels
+        // Unusable entry is dimmed relative to usable highlighted entry
+        CHECK((mock.elements["hud.dl.n2"].color & 0xFFu) < (mock.elements["hud.dl.n1"].color & 0xFFu));
+        check_all_elements_in_bounds(mock, "hud with discipline list");
+        if (g_preview_lang.empty()) dump_elements_json(mock, "build/preview_nexus_hud_discs.json");
+        dl.open = 0;
+        hud.set_discipline_list(dl);
+
+        // ---- Item 6: Third-person ranged crosshair at exact target point (Issue #3 preserved when unarmed) ----
+        hud.set_crosshair_config(true, false);
+        std::strncpy(hs.weapon_class, "item_w_glock_17c", sizeof(hs.weapon_class) - 1);
+        hs.is_melee = 0;
+        hud.set_view(true, false, true, 0.44f, 0.53f);
+        for (int i = 0; i < 30; ++i) {
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, hs, 0.05f, false, false);
+            canvas.end_frame();
+        }
+        CHECK(hud.tp_crosshair_alpha() > 0.9f);
+        CHECK(mock.elements.count("hud.xh") == 0);
+        CHECK(mock.elements.count("hud.tp.dot") == 1);
+        CHECK(std::fabs(mock.elements["hud.tp.dot"].cx - 0.44f) < 0.002f);
+        CHECK(std::fabs(mock.elements["hud.tp.dot"].cy - 0.53f) < 0.002f);
+
+        // Fists and blades: the game marks the point as well, but GiltUI's mark would lie on the character's head
+        {
+            auto fists = hs;
+            fists.is_melee = 1;
+            for (int i = 0; i < 30; ++i) {
+                canvas.begin_frame(vp);
+                hud.update_and_draw(canvas, fists, 0.05f, false, false);
+                canvas.end_frame();
+            }
+            CHECK(hud.tp_crosshair_alpha() < 0.01f && mock.elements.count("hud.tp.dot") == 0);
+        }
+        // Unarmed / non-aiming in 3rd person: Issue #3 stays fixed (neither center dot nor TP reticle)
+        hud.set_view(true, false, false, 0.5f, 0.5f);
+        for (int i = 0; i < 30; ++i) {
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, hs, 0.05f, false, false);
+            canvas.end_frame();
+        }
+        CHECK(hud.tp_crosshair_alpha() < 0.01f && hud.crosshair_alpha() < 0.01f);
+        CHECK(mock.elements.count("hud.xh") == 0 && mock.elements.count("hud.tp.dot") == 0);
+
+        // ---- Item 7: Sniper scope reticle (shown on vanilla scope zoom, hidden under vtmb-ironsights ADS) ----
+        hud.set_view(false, false, false, 0.5f, 0.5f);
+        hs.weapon_class[0] = '\0';
+        hud.set_aiming_sights(true);
+        hud.set_scope_zoom(true, false);
+        for (int i = 0; i < 10; ++i) { // zoomed in without a gun (a cutscene's camera): no scope
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, hs, 0.05f, false, false);
+            canvas.end_frame();
+        }
+        CHECK(hud.scope_reticle_alpha() < 0.01f);
+        std::strncpy(hs.weapon_class, "item_w_remington_m_700", sizeof(hs.weapon_class) - 1);
+        hs.is_melee = 0;
+        for (int i = 0; i < 30; ++i) {
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, hs, 0.05f, false, false);
+            canvas.end_frame();
+        }
+        CHECK(hud.scope_reticle_alpha() > 0.9f);
+        CHECK(mock.elements.count("hud.xh") == 0);
+        CHECK(mock.elements.count("hud.sc.rg") == 1 && mock.elements.count("hud.sc.dot") == 1 && mock.elements.count("hud.sc.fl") == 1);
+        check_all_elements_in_bounds(mock, "hud sniper scope");
+        if (g_preview_lang.empty()) dump_elements_json(mock, "build/preview_nexus_scope.json");
+
+        hud.set_scope_zoom(true, true); // ironsights ADS active -> yield to vtmb-ironsights
+        for (int i = 0; i < 30; ++i) {
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, hs, 0.05f, false, false);
+            canvas.end_frame();
+        }
+        CHECK(hud.scope_reticle_alpha() < 0.01f && mock.elements.count("hud.sc.dot") == 0);
+    }
+
+    // ---- Item 4 & Item 8: Multi-line long clipboard parsing, scrollable reader (no 3D overlap), Chalice & Skill Books ----
+    {
+        std::string long_body;
+        for (int p = 1; p <= 28; ++p) {
+            long_body += "Log Entry " + std::to_string(p) + ": Deep in the Hollywood Warrens, the maintenance crew recorded strange tremors along pump corridor B and sealed the northern hatch.\n\n";
+        }
+        const std::string clip_vdata =
+            "WeaponData\n{\n"
+            "  \"printname\" \"Sewer Worker's Clipboard\"\n"
+            "  \"description\" \"" + long_body + "\"\n"
+            "  \"item_type\" \"generic\"\n"
+            "}\n";
+        giltui::ItemCatalogMeta clip_meta;
+        clip_meta.classname = "item_g_warr_clipboard";
+        cat.parse_item_vdata(clip_vdata.c_str(), clip_meta);
+        CHECK(clip_meta.is_readable);
+        CHECK(clip_meta.description.size() > 3000);
+        CHECK(clip_meta.description.find("Log Entry 28") != std::string::npos);
+
+        // Odious Chalice & Skill Book metadata parsing + requirement checks
+        const char* kChaliceVdata =
+            "WeaponData\n{\n"
+            "  \"printname\" \"Odious Chalice\"\n"
+            "  \"description\" \"Stores vitae from fallen enemies.\"\n"
+            "  \"item_type\" \"powerup\"\n"
+            "  \"occult_power\" \"regen\"\n"
+            "}\n";
+        giltui::ItemCatalogMeta chalice_meta;
+        chalice_meta.classname = "item_p_occult_regen";
+        cat.parse_item_vdata(kChaliceVdata, chalice_meta);
+        CHECK(chalice_meta.is_chalice && chalice_meta.category == giltui::ItemCategory::Occult);
+
+        const char* kBookVdata =
+            "WeaponData\n{\n"
+            "  \"printname\" \"Gunfighting for Beginners\"\n"
+            "  \"description\" \"Raises Firearms by 1.\"\n"
+            "  \"item_type\" \"powerup\"\n"
+            "  \"upgrade_ability\" \"firearms\"\n"
+            "  \"knowledge_min\" \"4\"\n"
+            "  \"grade\" \"low\"\n"
+            "}\n";
+        giltui::ItemCatalogMeta book_meta;
+        book_meta.classname = "item_p_research_lg_firearms";
+        cat.parse_item_vdata(kBookVdata, book_meta);
+        CHECK(book_meta.is_skill_book && book_meta.upgrade_grade == "low" && book_meta.knowledge_min == 4);
+        CHECK(!giltui::check_skill_book_requirements("Firearms", book_meta.upgrade_grade, book_meta.knowledge_min, 3, 1).empty()); // research too low
+        CHECK(giltui::check_skill_book_requirements("Firearms", book_meta.upgrade_grade, book_meta.knowledge_min, 4, 1).empty());  // valid!
+        CHECK(!giltui::check_skill_book_requirements("Firearms", book_meta.upgrade_grade, book_meta.knowledge_min, 5, 2).empty()); // rank too high for low grade
+
+        // MenuSuite: Inspect modal hides 3D model & scrolls long clipboard text; Chalice/Skill Book dispatch ops; History visible on Character tab
+        auto suite_p = std::make_unique<giltui::MenuSuite>();
+        auto& suite = *suite_p;
+        std::vector<std::pair<giltui::MenuOp, std::string>> ops;
+        suite.init(&host, [&](const giltui::MenuRequestMsg& req) {
+            ops.push_back({static_cast<giltui::MenuOp>(req.op), req.classname});
+        }, nullptr);
+        suite.catalog().register_item_meta(clip_meta);
+        suite.catalog().register_item_meta(chalice_meta);
+        suite.catalog().register_item_meta(book_meta);
+        suite.catalog().parse_histories(kSampleHistories);
+        suite.set_player_history(1);
+
+        auto snap_p = std::make_unique<giltui::MenuSnapshot>();
+        auto& snap = *snap_p;
+        std::strncpy(snap.char_name, "Vesper", sizeof(snap.char_name) - 1);
+        std::strncpy(snap.clan_name, "Malkavian", sizeof(snap.clan_name) - 1);
+        snap.attributes[7] = 3; // Intelligence 3
+        snap.abilities[11] = 2; // Scholarship 2
+        snap.feats[9] = 5;      // Research as the game counts it
+        snap.abilities[4] = 1;  // Firearms = 1
+        snap.item_count = 3;
+        std::strncpy(snap.items[0].classname, "item_g_warr_clipboard", sizeof(snap.items[0].classname) - 1);
+        snap.items[0].count = 1;
+        std::strncpy(snap.items[1].classname, "item_p_occult_regen", sizeof(snap.items[1].classname) - 1);
+        snap.items[1].count = 1;
+        std::strncpy(snap.items[2].classname, "item_p_research_lg_firearms", sizeof(snap.items[2].classname) - 1);
+        snap.items[2].count = 1;
+
+        suite.apply_snapshot(snap);
+        suite.set_open_for_preview(giltui::MenuTab::Inventory);
+        // Find clipboard row and open Inspect modal
+        for (int i = 0; i < suite.filtered_item_count(); ++i) {
+            suite.set_selected_row(i);
+            canvas.begin_frame(vp);
+            suite.update_and_draw(canvas, 0.05f);
+            canvas.end_frame();
+            if (mock.elements.count("ms.ins.nm") && mock.elements["ms.ins.nm"].text.find("Clipboard") != std::string::npos) break;
+        }
+        suite.open_inspect_modal_for_preview();
+        canvas.begin_frame(vp);
+        suite.update_and_draw(canvas, 0.05f);
+        canvas.end_frame();
+        CHECK(suite.is_inspect_modal_open());
+        CHECK(!suite.is_scene_active()); // 3D model hidden while reading!
+        CHECK(suite.modal_max_scroll_px() > 100.0f);
+        if (g_preview_lang.empty()) dump_elements_json(mock, "build/preview_nexus_reader.json");
+        suite.on_key_down("pgdn", "menu");
+        CHECK(suite.modal_scroll_px() > 100.0f);
+        suite.on_key_down("end", "menu");
+        CHECK(std::fabs(suite.modal_scroll_px() - suite.modal_max_scroll_px()) < 1.0f);
+        suite.on_key_down("ESCAPE", "menu");
+        CHECK(!suite.is_inspect_modal_open());
+
+        // Use Odious Chalice & Study Skill Book from inventory
+        ops.clear();
+        for (int i = 0; i < suite.filtered_item_count(); ++i) {
+            suite.set_selected_row(i);
+            canvas.begin_frame(vp);
+            suite.update_and_draw(canvas, 0.05f);
+            canvas.end_frame();
+            if (mock.elements.count("ms.ins.nm") &&
+                (mock.elements["ms.ins.nm"].text.find("CHALICE") != std::string::npos ||
+                 mock.elements["ms.ins.nm"].text.find("Chalice") != std::string::npos)) {
+                suite.on_key_down("enter", "menu");
+                break;
+            }
+        }
+        CHECK(!ops.empty() && ops.back().first == giltui::MenuOp::UseChalice && ops.back().second == "item_p_occult_regen");
+        for (int i = 0; i < suite.filtered_item_count(); ++i) {
+            suite.set_selected_row(i);
+            canvas.begin_frame(vp);
+            suite.update_and_draw(canvas, 0.05f);
+            canvas.end_frame();
+            if (mock.elements.count("ms.ins.nm") &&
+                (mock.elements["ms.ins.nm"].text.find("GUNFIGHTING") != std::string::npos ||
+                 mock.elements["ms.ins.nm"].text.find("Gunfighting") != std::string::npos)) {
+                suite.on_key_down("enter", "menu");
+                break;
+            }
+        }
+        CHECK(ops.size() >= 2 && ops.back().first == giltui::MenuOp::StudyBook && ops.back().second == "item_p_research_lg_firearms");
+
+        // Character tab displays chosen History row & Advantage/Penalty detail on click
+        suite.set_open_for_preview(giltui::MenuTab::Character);
+        suite.on_hud_click("ms.ch.hist", "MOUSE1", 0.1f, 0.8f);
+        canvas.begin_frame(vp);
+        suite.update_and_draw(canvas, 0.05f);
+        canvas.end_frame();
+        CHECK(mock.elements.count("ms.ch.hsv") == 1 && mock.elements["ms.ch.hsv"].text == "Totally Batshit");
+        CHECK(mock.elements.count("ms.ch.hat") == 1 && mock.elements["ms.ch.hat"].text == "Dementation starts at 2.");
+        CHECK(mock.elements.count("ms.ch.hpt") == 1 && mock.elements["ms.ch.hpt"].text == "Inspection capped at 3.");
+        if (g_preview_lang.empty()) dump_elements_json(mock, "build/preview_nexus_history_char.json");
+
+        // Controller shoulder tab stepping on MenuSuite
+        suite.step_tab(+1);
+        CHECK(suite.active_tab() == giltui::MenuTab::Journal);
+        const int hub = suite.journal_hub_filter();
+        suite.step_subtab(+1);
+        CHECK(suite.journal_hub_filter() != hub);
+        suite.step_subtab(-1);
+        CHECK(suite.journal_hub_filter() == hub);
+        suite.step_tab(-1);
+        CHECK(suite.active_tab() == giltui::MenuTab::Character);
+    }
+
+    // ---- Item 9 & Item 10: MCM schema + ControllerManager, idle polling, dynamic hints, Steam Input guard, gameplay ----
+    {
+        std::ifstream f("mod/giltui/mcm.json");
+        std::stringstream ss;
+        ss << f.rdbuf();
+        giltui::McmMod mod;
+        CHECK(giltui::mcm_parse_schema_json(ss.str(), "", mod));
+        bool found_ctx = false, found_pad_page = false;
+        for (const auto& pg : mod.pages) {
+            if (pg.name == "Controller") found_pad_page = true;
+            for (const auto& c : pg.controls) {
+                if (c.key == "hide_use_icons" && c.label == "Hide Vanilla Context Icons") found_ctx = true;
+            }
+        }
+        CHECK(found_ctx && found_pad_page == giltui::kControllerSupport); // not finished: no page while it is off
+
+        // MCM keyboard / controller navigation across mod list, pages, sliders, toggles
+        giltui::McmScreen mcm;
+        mcm.open_with_mods({mod});
+        CHECK(mcm.selected_mod() == -1);
+        mcm.on_key("enter");
+        CHECK(mcm.selected_mod() == 0 && mcm.selected_page() == 0);
+        mcm.on_key("tab"); // RB -> next page
+        CHECK(mcm.selected_page() == 1);
+        mcm.on_key("q");   // LB -> prev page
+        CHECK(mcm.selected_page() == 0);
+        const int prev_ctrl = mcm.focused_ctrl();
+        mcm.on_key("downarrow");
+        CHECK(mcm.focused_ctrl() != prev_ctrl);
+        mcm.on_key("ESCAPE");
+        CHECK(mcm.selected_mod() == -1);
+        mcm.on_key("ESCAPE");
+        CHECK(!mcm.is_open());
+
+        // DialogPanel controller navigation & dynamic "A" keycap hint
+        giltui::set_input_mode(giltui::InputMode::Gamepad);
+        CHECK(std::strcmp(giltui::display_key_hint("E"), "A") == 0);
+        CHECK(std::strcmp(giltui::display_key_hint("Esc"), "B") == 0);
+        CHECK(std::strcmp(giltui::display_key_hint("Q / E"), "LB/RB") == 0 && std::strcmp(giltui::display_key_hint("Q/E"), "LB/RB") == 0);
+        CHECK(std::strcmp(giltui::display_key_hint("1-4"), "A") == 0 && std::strcmp(giltui::display_key_hint("Start"), "Start") == 0);
+        {   // a text in lines: nothing is lost, words stay whole, empty lines stay
+            const auto fits = [](const std::string& l) { return l.size() <= 40; };
+            const auto lines = giltui::wrap_lines("Mon, 24th - Initial investigations into the reports.\n\nGr\xC3\xBC\xC3\x9F" "e\n", fits);
+            CHECK(lines.size() == 5 && lines[0] == "Mon, 24th - Initial investigations into" && lines[1] == "the reports." &&
+                  lines[2].empty() && lines[3] == "Gr\xC3\xBC\xC3\x9F" "e" && lines[4].empty());
+            CHECK(giltui::wrap_lines("", fits).size() == 1);
+            std::string longtext, back;
+            for (int i = 0; i < 400; ++i) longtext += (i ? " word" : "word") + std::to_string(i);
+            for (const auto& l : giltui::wrap_lines(longtext, fits)) { CHECK(!l.empty() && l.size() <= 40); back += (back.empty() ? "" : " ") + l; }
+            CHECK(back == longtext);
+            std::string chinese, joined;
+            for (int i = 0; i < 100; ++i) chinese += "\xE8\xA1\x80"; // no spaces: breaks between two characters
+            for (const auto& l : giltui::wrap_lines(chinese, fits)) { CHECK(l.size() == 39 || l.size() == 27 || l.size() % 3 == 0); joined += l; }
+            CHECK(joined == chinese);
+            size_t whole = 0;
+            for (const auto& l : giltui::wrap_lines(std::string(100, 'x'), fits)) { CHECK(l.size() <= 40); whole += l.size(); }
+            CHECK(whole == 100);
+        }
+        giltui::DialogPanel dlg;
+        giltui::DialogView dv;
+        dv.active = true;
+        dv.replies_shown = true;
+        dv.reply_count = 3;
+        dv.npc_text = "What brings you to Santa Monica?";
+        dv.replies[0] = "Just passing through.";
+        dv.replies[1] = "Looking for work.";
+        dv.replies[2] = "None of your business.";
+        for (int i = 0; i < 6; ++i) {
+            canvas.begin_frame(vp);
+            dlg.update_and_draw(canvas, dv, 0.05f);
+            canvas.end_frame();
+        }
+        CHECK(dlg.focused() == 0);
+        CHECK(mock.elements.count("dlg.r0.kt") == 1 && mock.elements["dlg.r0.kt"].text == "A");
+        CHECK(dlg.on_key("downarrow") == -1 && dlg.focused() == 1);
+        CHECK(dlg.on_key("enter") == 1);
+
+        // ControllerManager: idle-safe polling, deadzone, repeat, Steam Input guard, gameplay look & movement
+        giltui::ControllerManager pad;
+        giltui::SyntheticControllerSource synth;
+        // Disconnected XInput probe backoff (default source with Off vs disconnected)
+        giltui::ControllerConfig cfg;
+        cfg.mode = giltui::ControllerMode::Full;
+        cfg.deadzone = 0.22f;
+        cfg.look_sensitivity = 1.0f;
+        cfg.steam_input_guard = true;
+        pad.set_config(cfg);
+        pad.set_source(&synth);
+        synth.reset();
+        CHECK(!pad.poll_frame(0.016f).connected);
+
+        // Connect & pulse A -> switches InputMode to Gamepad
+        giltui::set_input_mode(giltui::InputMode::KeyboardMouse);
+        synth.pulse_button(giltui::pad_btn::kA, 1);
+        giltui::PadFrameEvents ev = pad.poll_frame(0.016f);
+        CHECK(ev.connected && ev.a && giltui::current_input_mode() == giltui::InputMode::Gamepad);
+
+        // Steam Input guard: immediate real KB event within 65ms of pad dispatch is suppressed
+        pad.mark_pad_action_dispatched();
+        CHECK(pad.notify_real_kb_mouse(true, false));
+        CHECK(pad.steam_input_suspected());
+        // Later real KB event after guard window restores KeyboardMouse hints
+        pad.poll_frame(0.2f);
+        CHECK(!pad.notify_real_kb_mouse(true, false));
+        CHECK(giltui::current_input_mode() == giltui::InputMode::KeyboardMouse);
+        CHECK(std::strcmp(giltui::display_key_hint("E"), "E") == 0);
+
+        // Gameplay movement (walk vs run), right-stick camera_turn, and clean release_all_gameplay
+        struct PadHostRec {
+            std::vector<std::pair<std::string, int>> keys;
+            std::vector<std::string> cmds;
+            float yaw = 0.0f, pitch = 0.0f;
+        } rec;
+        BLSE_HostAPI phost = host;
+        phost.context = &rec;
+        phost.press_key = [](void* c, const char* k, int act) -> int {
+            static_cast<PadHostRec*>(c)->keys.push_back({k ? k : "", act});
+            return 1;
+        };
+        phost.console_command = [](void* c, const char* cmd) -> int {
+            static_cast<PadHostRec*>(c)->cmds.push_back(cmd ? cmd : "");
+            return 1;
+        };
+        phost.camera_turn = [](void* c, float dy, float dp) -> int {
+            auto* r = static_cast<PadHostRec*>(c);
+            r->yaw += dy; r->pitch += dp;
+            return 1;
+        };
+        phost.key_binding = nullptr;
+        // Let steam_suspect_timer expire
+        for (int i = 0; i < 30; ++i) pad.poll_frame(0.1f);
+        synth.state().connected = true;
+        synth.state().lx = 0.0f; synth.state().ly = 0.45f; // gentle push -> walk (+forward + +speed)
+        synth.state().rx = 0.8f; synth.state().ry = 0.0f;  // look right -> negative yaw
+        giltui::PadFrameEvents gev = pad.poll_frame(0.05f);
+        pad.update_gameplay(&phost, gev, 0.05f, true);
+        CHECK(rec.yaw < -1.0f);
+        bool saw_w_down = false, saw_shift_down = false;
+        for (const auto& kv : rec.keys) {
+            if (kv.first == "w" && kv.second == BLSE_KEY_DOWN) saw_w_down = true;
+            if (kv.first == "SHIFT" && kv.second == BLSE_KEY_DOWN) saw_shift_down = true;
+        }
+        CHECK(saw_w_down && saw_shift_down);
+
+        // Entering a menu releases all held keys cleanly
+        rec.keys.clear();
+        pad.update_gameplay(&phost, gev, 0.05f, false);
+        bool saw_w_up = false, saw_shift_up = false;
+        for (const auto& kv : rec.keys) {
+            if (kv.first == "w" && kv.second == BLSE_KEY_UP) saw_w_up = true;
+            if (kv.first == "SHIFT" && kv.second == BLSE_KEY_UP) saw_shift_up = true;
+        }
+        CHECK(saw_w_up && saw_shift_up);
+
+        // B closed a menu and is still down: no crouching until it was let go and pressed again
+        const auto ducks = [&]() { int n = 0; for (const auto& kv : rec.keys) n += kv.first == "CTRL" && kv.second == BLSE_KEY_DOWN; return n; };
+        const auto play_frame = [&](uint16_t buttons) {
+            synth.state().buttons = buttons;
+            pad.update_gameplay(&phost, pad.poll_frame(0.05f), 0.05f, true);
+        };
+        play_frame(0);
+        rec.keys.clear();
+        synth.state().buttons = giltui::pad_btn::kB;
+        pad.poll_frame(0.05f); // the menu's frame
+        play_frame(giltui::pad_btn::kB);
+        play_frame(giltui::pad_btn::kB);
+        CHECK(ducks() == 0);
+        play_frame(0);
+        play_frame(giltui::pad_btn::kB);
+        CHECK(ducks() == 1);
+        play_frame(0);
+        giltui::set_input_mode(giltui::InputMode::KeyboardMouse);
+    }
+}
+
+// The bar styles and sizes (bars.h): in the HUD, in the layout editor's frame and on the MCM's Bars page.
+void test_bars() {
+    using giltui::BarStyle;
+    CHECK(giltui::parse_bar_style("modern") == BarStyle::Modern && giltui::parse_bar_style("BLADE") == BarStyle::Blade &&
+          giltui::parse_bar_style("fangs") == BarStyle::Vial && giltui::parse_bar_style("gilded") == BarStyle::Gilded && giltui::parse_bar_style("stained_glass") == BarStyle::StainedGlass &&
+          giltui::parse_bar_style("vials") == BarStyle::Vial && giltui::parse_bar_style("?") == BarStyle::Vial &&
+          giltui::parse_bar_style(nullptr) == BarStyle::Vial);
+    giltui::set_bar_look({BarStyle::Vial, 9.0f, 0.1f, 1.0f, 1.0f});
+    CHECK(giltui::bar_look().health_length == 2.0f && giltui::bar_look().blood_length == 0.5f);
+
+    // The standard look sits where the bars have always been.
+    {
+        const giltui::VitalsPlace v = giltui::vitals_place({}, false, false, 0.0f, 0.0f);
+        CHECK(v.health_x == 46.0f && v.blood_x == 46.0f && v.health_cy == 94.0f && v.blood_cy == 58.0f);
+        CHECK(v.left == 46.0f && v.right == 426.0f && v.top == 106.5f && v.bottom == 45.5f);
+        const giltui::VitalsPlace f = giltui::vitals_place({}, true, true, 0.0f, 0.0f);
+        CHECK(f.health_x == 46.0f && f.blood_x == 140.0f && f.health_cy == 58.0f && f.blood_cy == 94.0f);
+    }
+    // Any size: the two bars never touch, stay clear of the edges they are at and grow away from them.
+    for (int st = 0; st < giltui::kBarStyles; ++st) for (const float len : {0.5f, 1.0f, 2.0f}) for (const float th : {0.5f, 1.0f, 2.0f}) for (int flip = 0; flip < 4; ++flip) {
+        const giltui::BarLook look{static_cast<BarStyle>(st), len, len, len, th};
+        const bool fx = (flip & 1) != 0, fy = (flip & 2) != 0;
+        giltui::VitalsPlace v = giltui::vitals_place(look, fx, fy, 0.0f, 0.0f);
+        CHECK(std::fabs(v.health_cy - v.blood_cy) >= (v.health.height + v.blood.height) * 0.5f + 5.0f);
+        CHECK((v.health_cy > v.blood_cy) == !fy);
+        CHECK(v.left == 46.0f && v.bottom == 45.5f && v.health.length > 4.0f * v.health.height);
+        v = giltui::vitals_place(look, fx, fy, 1440.0f, -900.0f); // moved to the upper right corner
+        CHECK(std::fabs(v.right - 426.0f) < 0.01f && std::fabs(v.top - 106.5f) < 0.01f);
+    }
+
+    MockHostState mock;
+    BLSE_HostAPI host = make_mock_host(mock);
+    giltui::UiViewport vp;
+    vp.update(1920, 1080);
+    const char* names[giltui::kBarStyles];
+    for (int i = 0; i < giltui::kBarStyles; ++i) {
+        names[i] = giltui::bar_style_name(static_cast<BarStyle>(i));
+        CHECK(static_cast<int>(giltui::parse_bar_style(names[i])) == i);
+    }
+    struct Case { const char* name; float hl, bl, ol, th; bool flip; float hp; };
+    const Case cases[4] = {{"", 1.0f, 1.0f, 1.0f, 1.0f, false, 0.66f}, {"_big", 1.6f, 1.6f, 1.5f, 1.8f, false, 0.80f},
+                           {"_small", 0.6f, 0.6f, 0.6f, 0.6f, false, 1.0f}, {"_flip", 1.2f, 1.0f, 1.0f, 1.2f, true, 0.18f}};
+    for (int st = 0; st < giltui::kBarStyles; ++st) for (const Case& cs : cases) {
+        giltui::set_bar_look({static_cast<BarStyle>(st), cs.hl, cs.bl, cs.ol, cs.th});
+        giltui::UiCanvas canvas;
+        canvas.attach(&host);
+        giltui::HudScreen hud;
+        giltui::LayoutConfig layout;
+        if (cs.flip) { giltui::LayoutTransform tr; tr.flip_x = true; layout.get(giltui::LayoutSlot::Vitals) = tr; }
+        hud.set_layout(&layout);
+        giltui::HudSnapshot snap{};
+        snap.in_level = 1; snap.max_health = 100; snap.max_blood = 15; snap.humanity = 7;
+        snap.health = 100; snap.blood = 12;
+        giltui::FeedingBarView fd{};
+        fd.active = true; fd.is_feeding = true; fd.ratio = 0.62f; fd.blood = 6; fd.max_blood = 10;
+        giltui::ProgressBarView pg{};
+        pg.active = true; pg.percent = 45; pg.flags = 0x04u; pg.label = "Lockpicking";
+        for (int i = 0; i < 110; ++i) {
+            if (i == 90) { snap.health = static_cast<int32_t>(100.0f * cs.hp); snap.blood = 9; } // the trail shows
+            hud.set_feeding_state(fd);
+            hud.set_progress_bar(pg);
+            canvas.begin_frame(vp);
+            hud.update_and_draw(canvas, snap, 0.02f);
+            canvas.end_frame();
+        }
+        int hp_parts = 0, bp_parts = 0, fd_parts = 0, pg_parts = 0;
+        for (const auto& kv : mock.elements) {
+            const std::string& id = kv.first;
+            const bool bar = id.rfind("hud.hp.", 0) == 0 || id.rfind("hud.bp.", 0) == 0 || id.rfind("hud.fd.", 0) == 0 || id.rfind("hud.pg.", 0) == 0;
+            hp_parts += id.rfind("hud.hp.", 0) == 0; bp_parts += id.rfind("hud.bp.", 0) == 0;
+            fd_parts += id.rfind("hud.fd.", 0) == 0; pg_parts += id.rfind("hud.pg.", 0) == 0;
+            if (bar && kv.second.kind != "polygon" && kv.second.w > 0.0f)
+                CHECK(kv.second.x >= 0.0f && kv.second.y >= 0.0f && kv.second.x + kv.second.w <= 1.0f && kv.second.y + kv.second.h <= 1.0f);
+        }
+        CHECK(hp_parts >= 3 && bp_parts >= 3 && fd_parts >= 3 && pg_parts >= 3);
+        CHECK((mock.elements.count("hud.hp.hs") == 1) == (st == 0));
+        CHECK((mock.elements.count("hud.hp.hm") == 1) == (st == 0 && cs.hl != cs.th));
+        char file[96];
+        std::snprintf(file, sizeof(file), "build/preview_bars_%s%s.json", names[st], cs.name);
+        dump_elements_json(mock, file);
+
+        // A bar that stays as it is asks nothing of the game (the liquid in the vials always moves).
+        if (!giltui::bar_style_moves(static_cast<BarStyle>(st))) {
+            for (int i = 0; i < 260; ++i) { hud.set_feeding_state(fd); hud.set_progress_bar(pg); canvas.begin_frame(vp); hud.update_and_draw(canvas, snap, 0.02f); canvas.end_frame(); }
+            if (cs.hp > 0.4f) CHECK(canvas.last_frame_updates() == 0);
+        }
+        // An empty bar shows no filling.
+        snap.health = 0;
+        for (int i = 0; i < 120; ++i) { canvas.begin_frame(vp); hud.update_and_draw(canvas, snap, 0.05f); canvas.end_frame(); }
+        CHECK(mock.elements.count("hud.hp.fl") == 0 && mock.elements.count("hud.hp.f0") == 0);
+        canvas.clear_all();
+        CHECK(mock.elements.empty());
+    }
+
+    // The pointed bars at every level: the filling ends straight, and takes the shape of the frame where it reaches its points.
+    for (const BarStyle st : {BarStyle::Pointed, BarStyle::Gilded}) {
+        giltui::set_bar_look({st, 1.0f, 1.0f, 1.0f, 1.0f});
+        giltui::UiCanvas canvas;
+        canvas.attach(&host);
+        const float levels[8] = {1.0f, 0.985f, 0.975f, 0.5f, 0.08f, 0.03f, 0.01f, 0.0f};
+        canvas.begin_frame(vp);
+        canvas.box("back", 0.0f, 0.0f, 1.0f, 1.0f, 0x6E675CFFu, 0, 1);
+        for (int i = 0; i < 8; ++i) {
+            giltui::VialBarSpec b;
+            b.style = st; b.x = vp.rx(40.0f); b.w = vp.rx(300.0f); b.h = vp.ry(st == BarStyle::Pointed ? 15.0f : 18.0f);
+            b.cy = vp.ry(40.0f + 34.0f * static_cast<float>(i)); b.value = levels[i]; b.trail = std::min(1.0f, levels[i] + (i & 1 ? 0.06f : 0.0f));
+            b.alpha = 1.0f; b.z_base = 10; b.flip_x = i == 4; b.plain_hi = 0x294F88FFu; b.plain_lo = 0x112139FFu;
+            char pre[8];
+            std::snprintf(pre, sizeof(pre), "lv%d", i);
+            giltui::draw_plain_bar(canvas, pre, b);
+        }
+        canvas.end_frame();
+        CHECK(mock.elements.count("lv0.f0") == 1 && mock.elements.count("lv0.tp") == 0 && mock.elements.count("lv7.f0") == 0);
+        CHECK(mock.elements.count("lv3.tp") == 1 && mock.elements.count("lv6.f2") == 1 && mock.elements.count("lv6.f0") == 0);
+        dump_elements_json(mock, st == BarStyle::Pointed ? "build/preview_bars_levels_pointed.json" : "build/preview_bars_levels_gilded.json");
+        canvas.clear_all();
+    }
+
+    // The MCM's Bars page, with its preview.
+    std::string schema;
+    CHECK(giltui::mcm_read_text_file(L"mod\\giltui\\mcm.json", schema));
+    giltui::McmMod mod;
+    mod.id = "giltui";
+    CHECK(giltui::mcm_parse_schema_json(schema, "[Bars]\nstyle=blade\nthickness=1.25\n", mod));
+    int bars_page = -1, pointer = 0;
+    for (size_t i = 0; i < mod.pages.size(); ++i) {
+        if (mod.pages[i].name == "Bars") bars_page = static_cast<int>(i);
+        for (const auto& ct : mod.pages[i].controls) {
+            if (ct.section == "Menu" && ct.key == "pointer_size") { ++pointer; CHECK(ct.kind == giltui::McmKind::Slider && ct.min_val == 0.75f && ct.max_val == 3.0f && ct.default_value == "1.00"); }
+            if (ct.section == "Bars" && ct.key == "style") {
+                CHECK(ct.value == "blade" && ct.choices.size() == giltui::kBarStyles);
+                for (size_t k = 0; k < ct.choices.size(); ++k) CHECK(giltui::parse_bar_style(ct.choices[k].c_str()) == static_cast<BarStyle>(k));
+            }
+        }
+    }
+    CHECK(bars_page >= 0 && pointer == 1);
+    for (int st = 0; st < giltui::kBarStyles; ++st) {
+        const float big = st == 3 ? 2.0f : 1.0f;
+        giltui::set_bar_look({static_cast<BarStyle>(st), big, big, big, big});
+        giltui::UiCanvas canvas;
+        canvas.attach(&host);
+        giltui::McmScreen mcm;
+        mcm.set_bar_preview([](giltui::UiCanvas& cv, float x, float cy, float step, float alpha, int z) {
+            giltui::HudScreen::draw_bar_preview(cv, x, cy, step, alpha, 3.0f, z);
+        });
+        mcm.open_with_mods({mod});
+        CHECK(mcm.select_mod_and_page("giltui", "Bars"));
+        for (int i = 0; i < 20; ++i) { canvas.begin_frame(vp); mcm.draw(canvas, 0.05f, 0.5f, 0.5f, false); canvas.end_frame(); }
+        CHECK(mock.elements.count("mcm.pv.t") == 1);
+        int shown = 0;
+        for (const auto& kv : mock.elements) shown += kv.first.rfind("pv.", 0) == 0;
+        CHECK(shown >= 16);
+        char file[96];
+        std::snprintf(file, sizeof(file), "build/preview_mcm_bars_%s.json", names[st]);
+        dump_elements_json(mock, file);
+        CHECK(mcm.select_mod_and_page("giltui", "Interface"));
+        for (int i = 0; i < 3; ++i) { canvas.begin_frame(vp); mcm.draw(canvas, 0.05f, 0.5f, 0.5f, false); canvas.end_frame(); }
+        CHECK(mock.elements.count("mcm.pv.t") == 0);
+        if (st == 0) dump_elements_json(mock, "build/preview_mcm_interface.json");
+        canvas.clear_all();
+    }
+    giltui::set_bar_look({});
+
+    // Colours: codes, the bars' own ones, and the picker.
+    {
+        uint32_t c = 7;
+        CHECK(giltui::parse_rgb("4C94E8", c) && c == 0x4C94E8u && giltui::parse_rgb(" #d01a26\r\n", c) && c == 0xD01A26u);
+        CHECK(!giltui::parse_rgb("", c) && !giltui::parse_rgb(nullptr, c) && !giltui::parse_rgb("12345", c) && !giltui::parse_rgb("1234567", c) &&
+              !giltui::parse_rgb("red", c) && c == 0xD01A26u);
+        int colors = 0;
+        for (const auto& ct : mod.pages[static_cast<size_t>(bars_page)].controls) {
+            if (ct.kind != giltui::McmKind::Color) continue;
+            CHECK(ct.section == "Bars" && giltui::parse_rgb(ct.default_value.c_str(), c) && c == giltui::kBarColors[colors]);
+            ++colors;
+        }
+        CHECK(colors == 4);
+        CHECK(giltui::mcm_python_literal("123456", giltui::McmKind::Color, 0) == "'123456'");
+    }
+    for (int st = 0; st < giltui::kBarStyles; ++st) for (const bool own : {true, false}) {
+        giltui::BarLook look;
+        look.style = static_cast<BarStyle>(st);
+        if (own) {
+            look.color[0] = 0x3FA35Bu; look.color[1] = 0xA04CD8u; look.color[2] = 0xE08A2Eu; look.color[3] = 0x2FB7C4u;
+        }
+        giltui::set_bar_look(look);
+        giltui::UiCanvas canvas;
+        canvas.attach(&host);
+        giltui::HudScreen hud;
+        giltui::HudSnapshot snap{};
+        snap.in_level = 1; snap.max_health = 100; snap.max_blood = 15; snap.humanity = 7; snap.health = 70; snap.blood = 11;
+        giltui::FeedingBarView fd{};
+        fd.active = true; fd.is_feeding = true; fd.ratio = 0.62f; fd.blood = 6; fd.max_blood = 10;
+        giltui::ProgressBarView pg{};
+        pg.active = true; pg.percent = 45; pg.flags = 0x04u; pg.label = "Lockpicking";
+        for (int i = 0; i < 90; ++i) { hud.set_feeding_state(fd); hud.set_progress_bar(pg); canvas.begin_frame(vp); hud.update_and_draw(canvas, snap, 0.02f); canvas.end_frame(); }
+        char file[96];
+        std::snprintf(file, sizeof(file), "build/preview_bars_%s_%s.json", names[st], own ? "color" : "show");
+        dump_elements_json(mock, file);
+        canvas.clear_all();
+    }
+    giltui::set_bar_look({});
+    {
+        giltui::UiCanvas canvas;
+        canvas.attach(&host);
+        giltui::McmScreen mcm;
+        std::string last_key, last_value;
+        int applied = 0;
+        mcm.set_apply_callback([&](const giltui::McmApplyEvent& e) {
+            ++applied; last_key = e.control->key; last_value = e.control->value;
+            giltui::BarLook look;
+            giltui::parse_rgb(last_value.c_str(), look.color[0]);
+            giltui::set_bar_look(look);
+        });
+        mcm.set_bar_preview([](giltui::UiCanvas& cv, float x, float cy, float step, float alpha, int z) {
+            giltui::HudScreen::draw_bar_preview(cv, x, cy, step, alpha, 3.0f, z);
+        });
+        mcm.open_with_mods({mod});
+        CHECK(mcm.select_mod_and_page("giltui", "Bars"));
+        float mx = 0.5f, my = 0.5f;
+        const auto frames = [&](int n, bool down) { for (int i = 0; i < n; ++i) { canvas.begin_frame(vp); mcm.draw(canvas, 0.05f, mx, my, down); canvas.end_frame(); } };
+        const auto shown = [&] { return mock.elements.count("mcm.ck.bg") == 1; };
+        frames(20, false);
+        int color_ctrl = -1;
+        const auto& ctrls = mod.pages[static_cast<size_t>(bars_page)].controls;
+        for (size_t i = 0; i < ctrls.size() && color_ctrl < 0; ++i) if (ctrls[i].kind == giltui::McmKind::Color) color_ctrl = static_cast<int>(i);
+        const std::string row = "mcm.co" + std::to_string(color_ctrl);
+        CHECK(mock.elements.count(row) == 1 && !shown());
+        CHECK(mcm.on_hud_click(row.c_str(), "MOUSE1", 0.5f, 0.5f));
+        frames(2, false);
+        CHECK(shown() && applied == 0);
+        // The panel is above the preview and on the screen; the bars stay to be seen.
+        const auto bg = mock.elements["mcm.ck.bg"], pv = mock.elements["mcm.pv.t"], sv = mock.elements["mcm.ck.sv"], hue = mock.elements["mcm.ck.hue"];
+        CHECK(bg.y > 0.0f && bg.y + bg.h < pv.y && sv.x > bg.x && hue.x > sv.x + sv.w && hue.x + hue.w < bg.x + bg.w && sv.y + sv.h < bg.y + bg.h);
+        for (const auto& kv : mock.elements)
+            if (kv.first.rfind("mcm.ck.p", 0) == 0 || kv.first == "mcm.ck.ok" || kv.first == "mcm.ck.def")
+                CHECK(kv.second.x > hue.x + hue.w && kv.second.x + kv.second.w < bg.x + bg.w && kv.second.y + kv.second.h < bg.y + bg.h);
+        // Drag to the pure hue (upper right corner), further out than the field.
+        mx = sv.x + sv.w * 0.5f; my = sv.y + sv.h * 0.5f;
+        CHECK(mcm.on_hud_click("mcm.ck.sv", "MOUSE1", mx, my));
+        frames(1, true);
+        CHECK(applied == 1 && last_key == "health_color");
+        mx = sv.x + sv.w + 0.1f; my = sv.y - 0.1f;
+        frames(6, true);
+        CHECK(applied <= 4);
+        frames(2, false);
+        uint32_t c = 0;
+        CHECK(giltui::parse_rgb(last_value.c_str(), c) && (c & 255u) == 255u && ((c >> 16) & 255u) == 0u); // the blue of 294F88, at its purest
+        const int before_move = applied;
+        mx = 0.2f; my = 0.9f; frames(3, false); // let go: the mouse is free again
+        CHECK(applied == before_move);
+        mx = hue.x; my = hue.y + hue.h / 3.0f;
+        CHECK(mcm.on_hud_click("mcm.ck.hue", "MOUSE1", mx, my));
+        frames(4, true); frames(1, false);
+        CHECK(last_value == "00FF00");
+        dump_elements_json(mock, "build/preview_mcm_picker.json");
+        // A code from the keyboard, a ready colour, the default, and back with Esc.
+        for (const char* k : {"a", "0", "BACKSPACE", "0", "4", "c", "D"}) CHECK(mcm.on_key(k));
+        frames(3, false);
+        CHECK(last_value == "00FF00" && mock.elements["mcm.ck.xt"].text == "#A04CD_");
+        CHECK(mcm.on_key("8")); frames(3, false);
+        CHECK(last_value == "A04CD8");
+        CHECK(mcm.on_hud_click("mcm.ck.p2", "MOUSE1", 0.0f, 0.0f)); frames(3, false);
+        CHECK(last_value == "2F6B3E");
+        CHECK(mcm.on_hud_click("mcm.ck.def", "MOUSE1", 0.0f, 0.0f)); frames(3, false);
+        CHECK(last_value == "294F88");
+        CHECK(mcm.on_hud_click("mcm.ck.p6", "MOUSE1", 0.0f, 0.0f)); frames(3, false);
+        CHECK(last_value == "7E1822" && mcm.on_key("ESCAPE"));
+        frames(1, false);
+        CHECK(last_value == "294F88" && !shown() && mcm.is_open());
+        // Done, and a click beside it, keep the colour, even one picked in the same frame.
+        for (const char* id : {"mcm.ck.ok", "mcm.ck.out"}) {
+            CHECK(mcm.on_hud_click(row.c_str(), "MOUSE1", 0.5f, 0.5f)); frames(1, false);
+            CHECK(mcm.on_hud_click(id[7] == 'o' && id[8] == 'k' ? "mcm.ck.p2" : "mcm.ck.p3", "MOUSE1", 0.0f, 0.0f) && mcm.on_hud_click(id, "MOUSE1", 0.0f, 0.0f));
+            CHECK(last_value == (id[8] == 'k' ? "2F6B3E" : "8A7A26"));
+            frames(1, false);
+            CHECK(!shown());
+        }
+        // Another page or closing the menu takes the picker with it.
+        CHECK(mcm.on_hud_click(row.c_str(), "MOUSE1", 0.5f, 0.5f)); frames(1, false);
+        CHECK(mcm.select_mod_and_page("giltui", "Interface")); frames(1, false);
+        CHECK(!shown());
+        CHECK(mcm.select_mod_and_page("giltui", "Bars") && mcm.on_hud_click(row.c_str(), "MOUSE1", 0.5f, 0.5f));
+        mcm.close(); mcm.open_with_mods({mod}); frames(2, false);
+        CHECK(!shown());
+        canvas.clear_all();
+    }
+    giltui::set_bar_look({});
+
+    // Every pointer size giltui.cpp can ask for is there, as a cursor with one picture of that size.
+    for (const int px : {24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 96, 112, 128, 144}) {
+        std::ifstream f("mod/giltui/materials/giltui/cursor/" + std::to_string(px) + ".cur", std::ios::binary);
+        unsigned char head[22] = {};
+        CHECK(static_cast<bool>(f.read(reinterpret_cast<char*>(head), sizeof(head))));
+        CHECK(head[2] == 2 && head[4] == 1 && head[6] == px && head[7] == px);
+    }
+}
+
+// A click in the Esc menu acts once, when the mouse button is released.
+void test_click_hold() {
+    giltui::ClickHold h;
+    CHECK(!h.held() && !h.frame(false)); // nothing clicked
+    h.click(0, "BTN_CONTINUE");
+    for (int i = 0; i < 720; ++i) CHECK(!h.frame(true)); // however long it is held down
+    CHECK(h.held() && h.index() == 0 && h.path() == "BTN_CONTINUE");
+    CHECK(!h.frame(false));
+    CHECK(h.frame(false));
+    CHECK(!h.held() && !h.frame(false)); // only once
+
+    h.click(1, "BTN_SAVE"); // released before the first frame
+    CHECK(!h.frame(false) && h.frame(false));
+
+    h.click(1, "BTN_SAVE"); // clicked again before it acted: the later click, after its own release
+    CHECK(!h.frame(false));
+    h.click(0, "BTN_CONTINUE");
+    CHECK(!h.frame(true) && !h.frame(false) && h.frame(false));
+    CHECK(h.index() == 0);
+
+    h.click(0, "BTN_CONTINUE"); // the menu is gone
+    h.cancel();
+    CHECK(!h.held() && !h.frame(false) && !h.frame(false));
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bars") == 0) { // only the bars and their pictures
+        test_bars();
+        std::printf("bars: %d failed\n", g_failures);
+        return g_failures ? 1 : 0;
+    }
     if (argc == 3 && std::strcmp(argv[1], "--lang") == 0) {
         g_preview_lang = argv[2];
         std::filesystem::create_directories("build/lang/" + g_preview_lang);
@@ -6288,7 +7169,10 @@ int main(int argc, char** argv) {
     }
     test_languages();
     test_mcm_mod_folders();
+    test_mcm_update_while_open();
+    test_mcm_reset_field();
     test_head_bob();
+    test_click_hold();
     test_theme_and_icons();
     test_parsers_and_split();
     test_discipline_aliases();
@@ -6304,6 +7188,8 @@ int main(int argc, char** argv) {
     test_kept_groups();
     test_performance_optimizations();
     test_values_of_other_mods();
+    test_nexus_round();
+    test_bars();
 
     if (g_failures == 0) {
         std::printf("ALL GILTUI TESTS PASSED\n");

@@ -13,7 +13,7 @@
 namespace giltui {
 
 constexpr uint32_t kMenuProtoMagic   = 0x424D5531u; // "BMU1"
-constexpr uint32_t kMenuProtoVersion = 3u;
+constexpr uint32_t kMenuProtoVersion = 4u;
 
 constexpr const char* kTopicMenuReq  = "giltui.menu.req";
 constexpr const char* kTopicMenuSnap = "giltui.menu.snap";
@@ -45,7 +45,8 @@ enum class MenuOp : int32_t {
     Drop        = 3,
     SetFreeze   = 4,
     UpgradeStat = 5,
-    ReadBook    = 6  // a skill book: its ability goes up by one and the book is gone
+    UseChalice  = 6,
+    StudyBook   = 7
 };
 
 enum ItemEntryFlags : uint32_t {
@@ -95,13 +96,12 @@ struct MenuSnapshot {
     int32_t ack_ok = 1;
     char error[64] = {};
 
-    char char_name[48] = {};
+    char char_name[96] = {}; // UTF-8: letters of other alphabets take two or three bytes
     int32_t clan_id = 0;
     char clan_name[32] = {};
     char map_name[64] = {};
     char active_weapon[64] = {};
     char worn_armor[64] = {};
-    char book_read[64] = {}; // the skill book just read, in the one snapshot that tells of it
 
     int32_t health = 100;
     int32_t max_health = 100;
@@ -149,6 +149,8 @@ struct ItemCatalogMeta {
     bool is_quest = false;
     bool is_readable = false;
     bool is_consumable = false;
+    bool is_chalice = false;      // Odious Chalice / occult_power == "regen" (triggered via occult_regen_trigger)
+    bool is_skill_book = false;   // VTMB research skill book (upgrade_ability + grade + knowledge_min)
 
     int dmg_num = 0;
     std::string dmg_type;   // "Lethal", "Bashing", "Aggravated"
@@ -158,10 +160,25 @@ struct ItemCatalogMeta {
     int armor_rating = 0;
     int dex_penalty = 0;
     std::string upgrade_ability; // VTMB skill book ability ("firearms", "computer", "dodge", ...)
+    std::string upgrade_grade;   // VTMB skill book grade ("low", "mid", "high")
     int knowledge_min = 0;       // VTMB skill book Research requirement
-    int book_grade = 0;          // 1 low, 2 mid, 3 high: what the reader's ability must be; 0: not said, cannot be read
-    std::string occult_power;    // VTMB occult artifact power ("Dexterity", "BloodBuff", ...)
+    std::string occult_power;    // VTMB occult artifact power ("Dexterity", "BloodBuff", "regen", ...)
 };
+
+// One character history from vdata/system/histories000.txt (index matches m_iVHistoryID).
+struct HistoryDef {
+    int index = -1;
+    std::string internal_name;
+    std::string name;
+    std::string description;
+    std::string advantage; // ShortDescription
+    std::string penalty;   // ShortPenaltyDescription
+};
+
+// Pure helper: whether a skill book of `grade` ("low"/"mid"/"high") and `knowledge_min` can be studied
+// given the player's current `research_feat` and `ability_rank`. Returns empty string if OK, else reason.
+std::string check_skill_book_requirements(const std::string& ability_display, const std::string& grade,
+                                          int knowledge_min, int research_feat, int ability_rank);
 
 struct QuestStageDef {
     int id = 0;
@@ -251,7 +268,6 @@ int feat_value(const MenuSnapshot& snap, int feat, const FeatRule& rule, const T
 // The character's disciplines, also those without a point yet, in the order of kDisciplineDefs.
 std::vector<int> character_disciplines(const MenuSnapshot& snap);
 
-// Screen-side static data cache (reads vdata once through BLSE read_file + item_info).
 // How many points one more point of a trait gives the feat (kind: 0 attribute, 1 ability, 2 discipline); 0: none.
 int feat_gain(const FeatRule& rule, int kind, int index);
 
@@ -261,6 +277,7 @@ struct LevelHelp {
     bool empty() const { return text.empty(); }
 };
 
+// Screen-side static data cache (reads vdata once through BLSE read_file + item_info).
 class MenuCatalog {
 public:
     void init(const BLSE_HostAPI* host);
@@ -275,6 +292,14 @@ public:
     std::string stat_help_text(const std::string& internal_name) const;
     bool has_stat_help(const std::string& internal_name) const;
     LevelHelp stat_level_help(const std::string& internal_name, int level) const; // empty if the game says nothing
+    // Display name and per-level power name (1..5) from vdata/system/stats.txt (HelpTextH1..H5).
+    std::string discipline_display_name(const std::string& internal_name) const;
+    std::string discipline_power_name(const std::string& internal_name, int level) const;
+    bool discipline_has_powers(const std::string& internal_name) const; // Animalism, Dementation, Dominate, Thaumaturgy
+    // Character histories from vdata/system/histories000.txt.
+    const std::vector<HistoryDef>& histories() const { return histories_; }
+    const HistoryDef* find_history_by_id(int id) const;
+    const HistoryDef* find_history_by_name(const std::string& name) const;
     // What the game says about a clan (vdata/system/clandoc000.txt); empty if it says nothing.
     std::string clan_text(const std::string& clan_name) const;
     // The disciplines a clan starts with (the same file), as indexes into kDisciplineDefs; empty if it says nothing.
@@ -294,6 +319,7 @@ public:
     void parse_quest_objectives(const char* text);
     void parse_map_names(const char* text);
     void parse_stat_help(const char* text);
+    void parse_histories(const char* text);
     void parse_clan_docs(const char* text);
     void parse_feats(const char* text);
     void parse_item_vdata(const char* text, ItemCatalogMeta& meta) const;
@@ -316,22 +342,15 @@ private:
     std::unordered_map<std::string, std::string> map_names_;
     std::unordered_map<std::string, std::string> stat_help_;
     std::unordered_map<std::string, LevelHelp> stat_level_help_; // "dominate 3"
+    std::unordered_map<std::string, std::string> stat_display_names_;
+    std::unordered_map<std::string, std::array<std::string, 6>> disc_powers_; // index 1..5
+    std::vector<HistoryDef> histories_;
+    std::unordered_map<std::string, size_t> history_by_name_;
     std::unordered_map<std::string, std::string> clan_text_;
     std::unordered_map<std::string, std::vector<int>> clan_disciplines_;
     std::array<FeatRule, kNumFeats> feat_rules_ = default_feat_rules();
     std::unordered_map<std::string, std::string> quest_obj_overrides_;
 };
-
-// Whether the character can learn from a skill book, by the rules of the game's own inventory: Research of at least
-// knowledge_min, and the ability (with effects) below 2 for a low book, 2 or 3 for a mid one, 4 for a high one. The
-// game itself checks nothing once it is told to read.
-enum class BookState { NotABook, Readable, NeedsResearch, NeedsAbility, NothingToLearn };
-struct BookCheck {
-    BookState state = BookState::NotABook;
-    int ability = -1; // index into kAbilityDefs
-    int needs = 0;    // the Research or the ability that is missing
-};
-BookCheck check_book(const ItemCatalogMeta& meta, const MenuSnapshot& snap, const TraitRules& rules, const FeatRule& research);
 
 // World-side inventory/character/quest snapshot gatherer & action executor.
 class MenuWorld {
@@ -348,6 +367,7 @@ public:
     void handle_before_load();
     void handle_before_save();
     void handle_game_loaded();
+    void handle_chargen_finished(const char* char_name);
     void handle_item_equipped(const char* item_class);
     void handle_item_unequipped(const char* item_class);
     void handle_quest_changed(const char* quest_title, int state_id);
@@ -376,17 +396,14 @@ private:
     int deferred_snap_frames_ = 0;
     uint32_t deferred_seq_ = 0;
     std::string map_name_;
+    std::string char_name_;
+    std::string pending_cname_;
+    bool cname_dirty_ = false;
     std::string last_worn_armor_;
     std::string pending_equipped_weapon_;
     bool frozen_ = false;
     std::unordered_map<std::string, std::vector<int>> quest_history_;
     std::vector<std::string> quest_titles_;
-    MenuCatalog catalog_; // what a book teaches; read when the first one is
-    // A book being read. It is taken first, so that it can only be read if it can be taken. The command that gives the
-    // point runs with a later frame: if the point does not come, the book is given back.
-    struct Reading { std::string book; int ability = -1; int points = 0; int frames = 0; uint32_t seq = 0; };
-    Reading reading_;
-    void finish_reading();
 };
 
 } // namespace giltui

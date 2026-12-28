@@ -107,6 +107,9 @@ constexpr uint32_t kHealthMeniscus    = 0xA8D6FF98u;
 constexpr uint32_t kHealthTrail       = 0x2A4E8A70u; // Just-lost health, a darker blue
 constexpr uint32_t kHealthLowBody     = 0x3E0608FFu;
 constexpr uint32_t kHealthLowRim      = 0xB41822E0u;
+// The bar styles without glass (bars.cpp): the filling's start and end.
+constexpr uint32_t kLowPlainLo        = 0x43070BFFu;
+constexpr uint32_t kLowPlainHi        = 0xA6201EFFu;
 
 constexpr uint32_t kArterialTop       = 0xC4141FFFu; // Blood blade top gradient
 constexpr uint32_t kArterialBot       = 0x5A0610FFu; // Blood blade bottom gradient
