@@ -163,6 +163,7 @@ For every control:
 | `section`, `key` | Where the value stands in the `.ini` file: `[section]` and `key = value` |
 | `label`, `description` | The name of the setting, and the explanation at the bottom of the menu |
 | `default` | The value before anyone changes it, and the one the Defaults button brings back. Write it in quotes, also for numbers |
+| `reset` | What the Defaults button brings back, if that is not `default`. Empty (`""`): the button leaves this setting alone. For a script that sends its page to the menu itself, with the current values as `default` |
 | `min`, `max`, `step`, `decimals`, `suffix` | For a slider: its range, how far one click goes, digits after the point, and a unit such as `"x"` |
 | `choices`, `labels` | For a choice: the values for the `.ini` file, and the names the player reads, in the same order |
 | `button` | For an action: the text on the button |

@@ -33,6 +33,7 @@ struct McmControl {
     std::string description;
     std::string value;
     std::string default_value;
+    bool has_reset = false; // default_value is the schema's "reset": the mod says itself what Defaults brings back
     float min_val = 0.0f;
     float max_val = 1.0f;
     float step = 0.1f;
@@ -119,6 +120,9 @@ public:
 
     void open(const std::wstring& loader_dir, const std::vector<McmMod>* dynamic_mods = nullptr);
     void open_with_mods(std::vector<McmMod> mods); // for offline tests / custom sources
+    // A mod sent its pages again (or for the first time) while the menu is open. They are shown from the next draw on:
+    // a mod may send them while its own changed setting is still being applied.
+    void update_mod(McmMod mod);
     bool select_mod_and_page(const char* mod_id, const char* page_name = nullptr);
     void close();
     bool is_open() const { return open_; }
@@ -148,6 +152,8 @@ private:
     };
 
     void rebuild_page_layout();
+    void take_updated_mods();
+    void keep_first_defaults(McmMod& mod, bool only_remember);
     void apply_control(McmMod& mod, McmControl& ctrl, bool is_action);
     void reset_current_page_defaults();
     void update_slider_from_norm_x(int ctrl_index, float norm_x, const UiViewport& vp, bool commit);
@@ -160,6 +166,8 @@ private:
     bool open_ = false;
     float appear_ = 0.0f;
     std::vector<McmMod> mods_;
+    std::vector<McmMod> updated_mods_; // update_mod: not shown yet
+    std::unordered_map<std::string, std::string> first_defaults_; // mod, section, key, kind -> the default first seen since opening
     int selected_mod_ = -1;
     int selected_page_ = 0;
     float side_scroll_ = 0.0f;
