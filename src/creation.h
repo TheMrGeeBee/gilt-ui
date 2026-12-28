@@ -144,6 +144,7 @@ private:
     float shake_t_ = 0.0f;
     std::map<std::string, float> drop_fill_;       // pool -> shown points (eased toward the real count)
     std::map<std::string, std::string> trait_desc_; // stat -> the game's description, once seen
+    int last_question_ = -1;
     std::map<std::string, std::string> base_desc_;  // clan / history name (upper case) -> its description, once seen
     std::string base_text_for(const CreationView& v, const std::string& name) const;
     int origin_focus_ = -1;                        // the origin card the keyboard points at

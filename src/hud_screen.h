@@ -10,6 +10,8 @@
 
 namespace giltui {
 
+class MenuCatalog;
+
 struct ActiveToast {
     ToastKind kind = ToastKind::Info;
     std::string title;
@@ -26,6 +28,19 @@ struct WeaponListView {
     int highlighted = -1;
     char classes[8][64] = {};
     char names[8][64] = {};     // the game's printnames (or readable classnames)
+};
+
+// The game's "All Disciplines" selection list (slot1 / category 0, BLSE discipline_list).
+struct DisciplineListEntryView {
+    char name[64] = {};
+    int level = 0;              // current power level (0 = unlearned/unusable)
+    int usable = 0;             // 1 if usable
+};
+struct DisciplineListView {
+    int open = 0;
+    int count = 0;
+    int highlighted = -1;
+    DisciplineListEntryView entries[BLSE_DISCIPLINE_LIST_MAX];
 };
 
 // Ambient NPC subtitle lines read from BLSE's subtitle_state (replaces top-left CHudChat).
@@ -143,10 +158,13 @@ class HudScreen {
 public:
     void reset();
     void set_fonts(const char* display_face, const char* detail_face);
+    void set_catalog(const MenuCatalog* cat) { catalog_ = cat; }
     void push_toast(const HudToastMsg& msg);
     void set_demo_mode(bool enabled);
     // Each frame before update_and_draw: the weapon list to draw (open = 0 hides it).
     void set_weapon_list(const WeaponListView& view) { wlist_in_ = view; }
+    // Each frame before update_and_draw: the Available Disciplines list (slot1, open = 0 hides it).
+    void set_discipline_list(const DisciplineListView& view) { dlist_in_ = view; }
     // Each frame before update_and_draw: ambient NPC subtitles (count = 0 hides them).
     void set_subtitles(const SubtitleView& view) { subs_ = view; }
     // MCM subtitle linger duration multiplier (0.40x..2.00x; 1.0 = crisp default pacing).
@@ -179,6 +197,8 @@ public:
     void set_layout(const LayoutConfig* cfg) { layout_ = cfg; }
     // Draws all customizable HUD elements simultaneously with sample data for the Layout Editor.
     void draw_layout_preview(UiCanvas& canvas, float dt);
+    // The four bars in the chosen style and size below each other, for the MCM's Bars page (screen fractions).
+    static void draw_bar_preview(UiCanvas& canvas, float x, float cy, float step, float alpha, float time, int z);
     // Each frame before update_and_draw: active tutorial popup (active = false hides it).
     void set_tutorial_popup(const TutorialPopupView& view) { tut_in_ = view; }
     // Each frame before update_and_draw: whether crosshair points at a non-NPC interactable, stealth kill, or NPC.
@@ -189,9 +209,21 @@ public:
     }
     // Each frame before update_and_draw: whether player is aiming down iron sights / zoomed scope.
     void set_aiming_sights(bool aiming) { aiming_in_ = aiming; }
-    // Each frame before update_and_draw: whether the player is seen from outside, and whether the game itself has a
-    // crosshair for the middle of the screen then (camera mods with an aimed shot do; the game marks the target instead).
-    void set_view(bool third_person, bool game_crosshair) { third_person_in_ = third_person; game_crosshair_in_ = game_crosshair; }
+    // Each frame before update_and_draw: vanilla sniper/rifle scope zoom vs ironsights ADS mod.
+    void set_scope_zoom(bool scoped, bool ironsights_ads) {
+        scoped_zoom_in_ = scoped;
+        ironsights_ads_in_ = ironsights_ads;
+    }
+    // Each frame before update_and_draw: whether the player is seen from outside, whether the game itself has a
+    // center crosshair (camera mods), and whether the engine has an active 3rd-person aim target (ranged weapon).
+    void set_view(bool third_person, bool game_crosshair,
+                  bool tp_crosshair = false, float tp_x = 0.5f, float tp_y = 0.5f) {
+        third_person_in_ = third_person;
+        game_crosshair_in_ = game_crosshair;
+        tp_crosshair_in_ = tp_crosshair;
+        tp_crosshair_x_ = clampf(tp_x, 0.02f, 0.98f);
+        tp_crosshair_y_ = clampf(tp_y, 0.02f, 0.98f);
+    }
     // The dot itself: on at all, and also in third person. The sneak eye is not touched by either.
     void set_crosshair_config(bool on, bool in_third_person) { xh_on_ = on; xh_third_person_ = in_third_person; }
     // Each frame before update_and_draw: whether a readable note/sign (non-popup CSignUI) is open.
@@ -219,6 +251,9 @@ public:
     bool tutorial_popup_visible() const { return tut_alpha_ > 0.01f; }
     float interact_ring_alpha() const { return interact_ring_alpha_; }
     float crosshair_alpha() const { return crosshair_alpha_; }
+    float tp_crosshair_alpha() const { return tp_xh_alpha_; }
+    float scope_reticle_alpha() const { return scope_alpha_; }
+    float discipline_list_alpha() const { return dlist_alpha_; }
     float feeding_alpha() const { return feed_alpha_; }
     float progress_alpha() const { return prog_alpha_; }
     bool humanity_lost_active() const { return humanity_lost_active_; }
@@ -235,6 +270,7 @@ private:
     void draw_pickup_prompt(UiCanvas& canvas);
     void draw_toasts(UiCanvas& canvas);
     void draw_weapon_list(UiCanvas& canvas);
+    void draw_discipline_list(UiCanvas& canvas, const HudSnapshot& snap);
     void draw_subtitles(UiCanvas& canvas);
     void draw_tutorial_popup(UiCanvas& canvas);
     void draw_quest_banner(UiCanvas& canvas);
@@ -266,7 +302,9 @@ private:
     int32_t last_clip_ = -1;
     std::string last_weapon_class_;
     std::string last_active_disc_;
+    int32_t last_active_disc_level_ = 0;
     std::string last_selected_disc_;
+    int32_t last_selected_disc_level_ = 0;
 
     float calm_timer_ = 0.0f;
     float hp_change_timer_ = 0.0f;
@@ -302,6 +340,14 @@ private:
     WeaponListView wlist_;      // the last open list, kept while it fades out
     float wlist_alpha_ = 0.0f;
     float wlist_hl_pos_ = -1.0f; // smoothed highlighted row
+
+    // Available Disciplines selection list (replaces slot1 list)
+    DisciplineListView dlist_in_;
+    DisciplineListView dlist_;
+    float dlist_alpha_ = 0.0f;
+    float dlist_hl_pos_ = -1.0f;
+
+    const MenuCatalog* catalog_ = nullptr;
 
     // Ambient NPC subtitles (lower-center modern style, per-line pacing & speaker de-stacking)
     struct SubTrack {
@@ -348,10 +394,17 @@ private:
     bool stealth_kill_in_ = false;
     bool npc_target_in_ = false;
     bool aiming_in_ = false;
+    bool scoped_zoom_in_ = false;
+    bool ironsights_ads_in_ = false;
     bool note_open_in_ = false;
     float crosshair_alpha_ = 1.0f;
+    float tp_xh_alpha_ = 0.0f;
+    float scope_alpha_ = 0.0f;
     bool third_person_in_ = false;
     bool game_crosshair_in_ = false;
+    bool tp_crosshair_in_ = false;
+    float tp_crosshair_x_ = 0.5f;
+    float tp_crosshair_y_ = 0.5f;
     bool xh_on_ = true;
     bool xh_third_person_ = false;
     float interact_ring_alpha_ = 0.0f;
@@ -398,6 +451,7 @@ private:
     ShadowBox vitals_shadow_;
     ShadowBox combat_shadow_;
     ShadowBox wlist_shadow_;
+    ShadowBox dlist_shadow_;
 };
 
 } // namespace giltui

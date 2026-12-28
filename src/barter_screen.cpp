@@ -651,6 +651,26 @@ void BarterScreen::set_selling(bool sell) {
     play_sound(UiSound::Page);
 }
 
+void BarterScreen::toggle_side() {
+    if (!active_ || is_quickloot()) return;
+    set_selling(!selling_);
+}
+
+void BarterScreen::step_category(int dir) {
+    if (!active_ || is_quickloot() || dir == 0) return;
+    const int n = static_cast<int>(ItemCategory::Count);
+    const int cur = static_cast<int>(category_);
+    set_category(static_cast<ItemCategory>((cur + (dir > 0 ? 1 : n - 1)) % n));
+    play_sound(UiSound::Page);
+}
+
+void BarterScreen::rotate_scene(float delta_yaw, float delta_pitch) {
+    if (!active_ || !scene_active_) return;
+    scene_yaw_ += delta_yaw;
+    scene_pitch_ = clampf(scene_pitch_ + delta_pitch, -42.0f, 42.0f);
+    scene_manual_ = true;
+}
+
 void BarterScreen::set_loot_search_expanded(bool expanded) {
     if (mode_ != BLSE_BARTER_MODE_LOOT) return;
     if (loot_search_expanded_ == expanded) return;
@@ -2131,12 +2151,13 @@ void BarterScreen::draw_full_barter(UiCanvas& canvas, float dt, float alpha) {
         px = draw_key_prompt(canvas, mf, "br.ka1b", "br.act.all", "R", "Take All", px, bar_cy, alpha,
                              state_.merchant_count > 0, hovered_id_ == "br.act.all", text, Z + 14);
     }
+    const bool pad = current_input_mode() == InputMode::Gamepad;
     const char* switch_lbl = is_loot
         ? (selling_ ? "Switch to Container" : "Switch to Store")
         : (selling_ ? "Switch to Buy" : "Switch to Sell");
-    px = draw_key_prompt(canvas, mf, "br.ka2", "br.act.sw", "Tab", switch_lbl,
+    px = draw_key_prompt(canvas, mf, "br.ka2", "br.act.sw", pad ? "LB/RB" : "Tab", switch_lbl,
                          px, bar_cy, alpha, true, hovered_id_ == "br.act.sw", text, Z + 14);
-    px = draw_key_prompt(canvas, mf, "br.ka3", nullptr, "A/D", "Category", px, bar_cy, alpha * 0.82f,
+    px = draw_key_prompt(canvas, mf, "br.ka3", nullptr, pad ? "LT/RT" : "A/D", "Category", px, bar_cy, alpha * 0.82f,
                          true, false, text, Z + 14);
     draw_key_prompt(canvas, mf, "br.ka4", "br.act.exit", "Esc", "Exit", px, bar_cy, alpha * 0.90f,
                     true, hovered_id_ == "br.act.exit", text, Z + 14);

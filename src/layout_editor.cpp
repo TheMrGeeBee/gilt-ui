@@ -463,12 +463,12 @@ void LayoutEditor::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y
     // Center-Right: Preset Selector (< Name > + LOAD + SAVE) + RESET + DONE
     const std::string cur_pre = presets_.empty() ? "Default" : presets_[static_cast<size_t>(preset_idx_)];
     const float px0 = fx0 + 168.0f;
-    draw_btn("le.pr.prev", "\xE2\x97\x82", px0, 28.0f, false);
+    draw_btn("le.pr.prev", "\xE2\x80\xB9", px0, 28.0f, false);
     canvas.box("le.pr.box", mf.x(px0 + 32.0f), mf.y(tb_cy - 16.0f), mf.dw(116.0f), mf.dh(32.0f),
                0x100C0EE8u, 0xC9A35C55u, z_tb + 2, mf.dh(2.0f));
     canvas.text("le.pr.nm", upper_le(cur_pre).c_str(), mf.x(px0 + 90.0f), mf.y(tb_cy),
                 kLeBone, mf.font(12.0f), font_caps_.c_str(), 700, 0, 1, 1, z_tb + 3);
-    draw_btn("le.pr.next", "\xE2\x96\xB8", px0 + 152.0f, 28.0f, false);
+    draw_btn("le.pr.next", "\xE2\x80\xBA", px0 + 152.0f, 28.0f, false);
 
     draw_btn("le.pr.load", "LOAD",  px0 + 188.0f, 68.0f, false);
     draw_btn("le.pr.save", "SAVE",  px0 + 264.0f, 68.0f, false);

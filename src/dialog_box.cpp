@@ -209,7 +209,40 @@ int DialogPanel::on_hud_click(const char* id) const {
 
 void DialogPanel::on_hud_hover(const char* id) {
     hovered_ = -1;
-    if (id && std::strncmp(id, "dlg.r", 5) == 0 && id[5] >= '0' && id[5] <= '3' && id[6] == '\0') hovered_ = id[5] - '0';
+    if (id && std::strncmp(id, "dlg.r", 5) == 0 && id[5] >= '0' && id[5] <= '3' && id[6] == '\0') {
+        hovered_ = id[5] - '0';
+        focused_ = hovered_;
+    }
+}
+
+int DialogPanel::on_key(const char* key) {
+    if (!was_active_ || !key || !key[0]) return -1;
+    if (mode_ == Mode::Replies && shown_count_ > 0) {
+        if (_stricmp(key, "uparrow") == 0 || _stricmp(key, "w") == 0) {
+            focused_ = (focused_ + shown_count_ - 1) % shown_count_;
+            hovered_ = -1;
+            return -1;
+        }
+        if (_stricmp(key, "downarrow") == 0 || _stricmp(key, "s") == 0) {
+            focused_ = (focused_ + 1) % shown_count_;
+            hovered_ = -1;
+            return -1;
+        }
+        if (_stricmp(key, "enter") == 0 || _stricmp(key, "return") == 0 ||
+            _stricmp(key, "e") == 0 || _stricmp(key, "space") == 0) {
+            return std::clamp(focused_, 0, shown_count_ - 1);
+        }
+        if (key[0] >= '1' && key[0] <= '4' && key[1] == '\0') {
+            const int idx = key[0] - '1';
+            if (idx < shown_count_) return idx;
+        }
+        return -1;
+    }
+    if (_stricmp(key, "enter") == 0 || _stricmp(key, "return") == 0 ||
+        _stricmp(key, "e") == 0 || _stricmp(key, "space") == 0 || _stricmp(key, "escape") == 0) {
+        return kSkip;
+    }
+    return -1;
 }
 
 void DialogPanel::track(const DialogView& v, float dt) {
@@ -252,6 +285,8 @@ void DialogPanel::track(const DialogView& v, float dt) {
                 shown_level_[i] = i < v.reply_count ? v.reply_level[i] : 0;
             }
             replies_anim_ = 0.0f;
+            hovered_ = -1;
+            focused_ = 0;
         }
         pick_pending_ = false;
         picked_ = -1;
@@ -396,7 +431,8 @@ bool DialogPanel::update_and_draw(UiCanvas& canvas, const DialogView& v, float d
         float ra = a * smooth01((replies_anim_ - 0.06f * static_cast<float>(i)) / 0.22f);
         const bool chosen = mode_ == Mode::Picked && i == picked_;
         if (mode_ == Mode::Picked && !chosen) ra *= smooth01(others_fade_) * smooth01(others_fade_);
-        const bool hot = (mode_ == Mode::Replies && hovered_ == i) || chosen;
+        const bool pad_focus = (current_input_mode() == InputMode::Gamepad && hovered_ < 0 && focused_ == i);
+        const bool hot = (mode_ == Mode::Replies && (hovered_ == i || pad_focus)) || chosen;
         const float top = row_top[i];
         const float cy = top + 6.0f + base_cell * 0.585f;   // consistent optical centre across all rows & keycaps
 
@@ -413,13 +449,14 @@ bool DialogPanel::update_and_draw(UiCanvas& canvas, const DialogView& v, float d
                        mul_alpha(0xE2C078E6u, ra), 0, kZ + 3);
         }
 
-        // Key cap with the reply's number (keys 1-4 pick it, as in the game).
+        // Key cap with the reply's number (or "A" on the focused reply in controller mode).
         const float kw = 26.0f, kh = 24.0f, kx = box_x + 36.0f;
         std::snprintf(id, sizeof(id), "dlg.r%d.k", i);
         canvas.box(id, mf.x(kx), mf.y(cy - kh * 0.5f), mf.dw(kw), mf.dh(kh), mul_alpha(0x0A0708D0u, ra),
                    mul_alpha(hot ? 0xE2C078E6u : 0xC9A35C78u, ra), kZ + 3, mf.dh(3.0f));
         char num[4];
-        std::snprintf(num, sizeof(num), "%d", i + 1);
+        if (pad_focus) std::snprintf(num, sizeof(num), "A");
+        else std::snprintf(num, sizeof(num), "%d", i + 1);
         std::snprintf(id, sizeof(id), "dlg.r%d.kt", i);
         canvas.text(id, num, mf.x(kx + kw * 0.5f), mf.y(cy), mul_alpha(hot ? kReplyHot : theme::kBone, ra), key_px,
                     text_face_, 700, 0, 1, 1, kZ + 4);
