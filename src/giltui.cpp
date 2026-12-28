@@ -6,6 +6,7 @@
 #pragma comment(lib, "user32.lib")  // the creation test command posts key messages
 
 #include "blse_api.h"
+#include "click_hold.h"
 #include "barter_screen.h"
 #include "console_screen.h"
 #include "creation.h"
@@ -126,6 +127,7 @@ struct GiltUiState {
     bool pause_blur_fx_on = false;
     bool menu_backdrop_transparent = false;
     bool transition_defer_on = false;
+    giltui::ClickHold menu_click;   // a click in the Esc menu, until the mouse button is released
     bool awaiting_main_menu = false;
     bool front_drawing = false;   // a front-end screen is up and GiltUI draws it (game frames keep off the canvas)
     bool front_was_loading = false;
@@ -1959,6 +1961,25 @@ void press_front_button(int index) {
     press_menu_button(btn.path);
 }
 
+void drop_menu_click(const char* why) {
+    if (!g.menu_click.held()) return;
+    g.menu_click.cancel();
+    log_menu_click("click on button " + std::to_string(g.menu_click.index()) + " dropped before the mouse button was released: " + why);
+}
+
+// The Esc menu's clicked button, once the mouse button is up. Runs after the menu was drawn: front_view is this frame's.
+void run_menu_click() {
+    if (!g.menu_click.held()) return;
+    const int index = g.menu_click.index();
+    const auto& v = g.front_view;
+    if (v.mode != giltui::FrontView::Mode::Menu || !v.in_level) return drop_menu_click("the Esc menu is gone");
+    if (v.dialog_over || g.console.is_open() || g.mcm.is_open() || g.layout_editor.is_open()) return drop_menu_click("a window is open over the menu");
+    if (index < 0 || index >= static_cast<int>(v.buttons.size()) || v.buttons[static_cast<size_t>(index)].path != g.menu_click.path())
+        return drop_menu_click("the menu's buttons changed");
+    const int primary_vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if (g.menu_click.frame((GetAsyncKeyState(primary_vk) & 0x8000) != 0)) press_front_button(index);
+}
+
 // ---- Character creation (creation.h)
 constexpr const char* kCreationStage = "materials/giltui/creation/stage.jpg";
 constexpr const char* kCreationStageWide = "materials/giltui/creation/stage_wide.jpg";
@@ -2890,7 +2911,7 @@ void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*)
     g.has_last_ui_frame = true;
     if (dt < 0.0f || dt > 0.25f) dt = 1.0f / 60.0f;
 
-    if (cc_frame(dt)) return;
+    if (cc_frame(dt)) return drop_menu_click("character creation is open");
 
     giltui::FrontView v;
     if (front_on()) {
@@ -3019,6 +3040,7 @@ void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*)
         g.front_dlg_rect = {};
     }
     if (v.mode == giltui::FrontView::Mode::None) {
+        drop_menu_click("the Esc menu is gone");
         g.pending_dlg_key = {};
         if (g.mcm.is_open()) close_mcm();
         sync_pause_blur_fx(false);
@@ -3089,6 +3111,7 @@ void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*)
     if (g.console.is_visible()) g.console.update_and_draw(g.canvas, build_console_context(), dt);
     g.transition.update_and_draw(g.canvas, dt);
     g.canvas.end_frame();
+    run_menu_click();
 }
 
 // The game's own dialogs (Load / Save Game, "Are you sure?", message boxes, Options) take GiltUI's
@@ -3151,6 +3174,7 @@ void BLSE_CALL on_menu_opened(const char*, const void* payload, size_t size, voi
     char name[64] = {};
     if (giltui::parse_nul_field(payload, size, 1, name, sizeof(name)) && name[0]) {
         g.front_dlg_rect = {}; // a new window: look at it at once
+        drop_menu_click("a game screen opened"); // also one that is closed again before the next frame
         if (std::strcmp(name, "loading") == 0) {
             pick_loading_picture(); // a new picture for each load
             g.awaiting_main_menu = false;
@@ -3414,7 +3438,13 @@ void BLSE_CALL on_hud_click(const char*, const void* payload, size_t size, void*
             return;
         }
         const int b = g.front.on_hud_click(id);
-        if (b >= 0 && _stricmp(btn, "MOUSE1") == 0) press_front_button(b);
+        if (b >= 0 && _stricmp(btn, "MOUSE1") == 0) {
+            if (g.front_view.in_level && b < static_cast<int>(g.front_view.buttons.size())) {
+                g.menu_click.click(b, g.front_view.buttons[static_cast<size_t>(b)].path);
+            } else {
+                press_front_button(b);
+            }
+        }
         return;
     }
     if (g.barter.is_modal()) {

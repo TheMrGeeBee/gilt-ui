@@ -1,3 +1,4 @@
+#include "click_hold.h"
 #include "head_bob.h"
 #include "lang.h"
 #include "rose_art.h"
@@ -5712,6 +5713,31 @@ void test_values_of_other_mods() {
     check_all_elements_in_bounds(mock, "hud with a blood pool of 50");
 }
 
+// A click in the Esc menu acts once, when the mouse button is released.
+void test_click_hold() {
+    giltui::ClickHold h;
+    CHECK(!h.held() && !h.frame(false)); // nothing clicked
+    h.click(0, "BTN_CONTINUE");
+    for (int i = 0; i < 720; ++i) CHECK(!h.frame(true)); // however long it is held down
+    CHECK(h.held() && h.index() == 0 && h.path() == "BTN_CONTINUE");
+    CHECK(!h.frame(false));
+    CHECK(h.frame(false));
+    CHECK(!h.held() && !h.frame(false)); // only once
+
+    h.click(1, "BTN_SAVE"); // released before the first frame
+    CHECK(!h.frame(false) && h.frame(false));
+
+    h.click(1, "BTN_SAVE"); // clicked again before it acted: the later click, after its own release
+    CHECK(!h.frame(false));
+    h.click(0, "BTN_CONTINUE");
+    CHECK(!h.frame(true) && !h.frame(false) && h.frame(false));
+    CHECK(h.index() == 0);
+
+    h.click(0, "BTN_CONTINUE"); // the menu is gone
+    h.cancel();
+    CHECK(!h.held() && !h.frame(false) && !h.frame(false));
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--lang") == 0) {
         g_preview_lang = argv[2];
@@ -5729,6 +5755,7 @@ int main(int argc, char** argv) {
     test_languages();
     test_mcm_mod_folders();
     test_head_bob();
+    test_click_hold();
     test_theme_and_icons();
     test_parsers_and_split();
     test_discipline_aliases();
