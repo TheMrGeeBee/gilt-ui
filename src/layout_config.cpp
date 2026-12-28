@@ -338,10 +338,13 @@ LayoutScreenRect layout_slot_rect(LayoutSlot slot, const UiViewport& vp, const L
         dy_n = vp.ry(tr.dy);
         switch (slot) {
             case LayoutSlot::Vitals:
-                x0 = vp.rx(38.0f);  x1 = vp.rx(428.0f);
-                y0 = vp.from_bottom(114.0f); y1 = vp.from_bottom(40.0f);
+            {
+                const VitalsPlace p = vitals_place(bar_look(), tr.flip_x, tr.flip_y, tr.dx, tr.dy);
+                x0 = vp.rx(p.left - 8.0f);  x1 = vp.rx(p.right + 2.0f);
+                y0 = vp.from_bottom(p.top + 7.5f); y1 = vp.from_bottom(p.bottom - 5.5f);
                 ax = vp.rx(46.0f);  ay = vp.from_bottom(76.0f);
                 break;
+            }
             case LayoutSlot::Combat:
                 x0 = vp.from_right(414.0f); x1 = vp.from_right(44.0f);
                 y0 = vp.from_bottom(146.0f); y1 = vp.from_bottom(22.0f);
@@ -363,10 +366,13 @@ LayoutScreenRect layout_slot_rect(LayoutSlot slot, const UiViewport& vp, const L
                 ax = vp.from_right(54.0f); ay = vp.ry(485.0f);
                 break;
             case LayoutSlot::Feeding:
-                x0 = 0.5f - vp.rx(144.0f); x1 = 0.5f + vp.rx(144.0f);
-                y0 = vp.ry(52.0f);  y1 = vp.ry(92.0f);
+            {
+                const BarSize b = bar_size(kFeedHousing, bar_look(), bar_look().other_length);
+                x0 = 0.5f - vp.rx(b.length * 0.5f + 4.0f); x1 = 0.5f + vp.rx(b.length * 0.5f + 4.0f);
+                y0 = vp.ry(72.0f - b.height * 0.5f - 10.5f); y1 = vp.ry(72.0f + b.height * 0.5f + 10.5f);
                 ax = 0.5f;          ay = vp.ry(72.0f);
                 break;
+            }
             case LayoutSlot::QuestBanner:
                 x0 = 0.5f - vp.rx(280.0f); x1 = 0.5f + vp.rx(280.0f);
                 y0 = vp.ry(104.0f); y1 = vp.ry(214.0f);

@@ -6,8 +6,10 @@
 #pragma comment(lib, "user32.lib")  // the creation test command posts key messages
 
 #include "blse_api.h"
+#include "click_hold.h"
 #include "barter_screen.h"
 #include "console_screen.h"
+#include "controller.h"
 #include "creation.h"
 #include "dialog_box.h"
 #include "front_end.h"
@@ -65,7 +67,14 @@ constexpr int kGiltUiHudPartsMask =
     BLSE_HUD_PART_DISCIPLINE |
     BLSE_HUD_PART_AREA |
     BLSE_HUD_PART_FEED |
-    BLSE_HUD_PART_AMMO |
+    BLSE_HUD_PART_AMMO;
+// All vanilla bottom-center context / interact icons (doors, pickups, terminals, stealth kills,
+// talking to NPCs, looting containers, grabbable props, and carried physics-prop hand).
+constexpr int kGiltUiUseIconPartsMask =
+    BLSE_HUD_PART_USE_ICON |
+    BLSE_HUD_PART_USE_TALK |
+    BLSE_HUD_PART_USE_GRAB |
+    BLSE_HUD_PART_USE_LOOT |
     BLSE_HUD_PART_PHYSICS_HAND;
 // BLSE 0.8+: also the game's weapon selection lists (F1, F2, mouse wheel), and CTargeted (BLSE's
 // "target" part, 0x8000), which in VTMB also draws the weapon in hand and its "5/6" ammo at the bottom
@@ -86,6 +95,7 @@ struct GiltUiState {
     bool dialog_mouse = true;     // [Dialogue] mouse: replies can be clicked (cursor mode in conversations)
     bool dialog_stylized_fonts = false; // [Dialogue] stylized_fonts: modernized gothic fonts for special replies & Malkavian
     bool dialog_cursor_on = false;
+    bool cc_cursor_on = false;      // cursor mode held for the creation screens
     bool dialog_live = false;     // dialog_state says a conversation runs
     bool dialog_demo = false;     // giltui_dialog_demo: a sample conversation, for looking at the box
     int dialog_demo_stage = 0;
@@ -100,6 +110,19 @@ struct GiltUiState {
     giltui::LayoutEditor layout_editor;
     giltui::ConsoleScreen console;
     giltui::ScreenTransition transition;
+    giltui::ControllerManager pad;
+    giltui::SyntheticControllerSource synth_pad;
+    bool synth_pad_active = false;
+    float pointer_size = 1.0f;         // [Menu] pointer_size
+    bool custom_cursor_shown = false;
+    float pad_cursor_x = 0.0f, pad_cursor_y = 0.0f; // parts of a pixel the pointer has still to go
+    bool pad_click = false;                         // A holds the pointer's button down
+    float pad_cursor_quiet = 0.0f;                  // the pointer moves because of the stick, not of a mouse
+    POINT pad_cursor_last{};                        // where the pointer was at the last frame
+    int pad_cursor_moves = 0;                       // frames it moved in, shortly after each other
+    Clock::time_point pad_cursor_moved{};
+    std::string pad_hover_id;                       // what the resting pointer is on while the controller is in use
+    bool pad_hover_kept = false;
     bool console_enabled = true;       // [Console] enabled: SkyUI-style bottom gothic console overhaul
     bool console_synced = false;       // true once initial buffered log replay was requested from BLSE
     bool console_cursor_on = false;    // true when console itself acquired cursor mode in-level
@@ -126,6 +149,7 @@ struct GiltUiState {
     bool pause_blur_fx_on = false;
     bool menu_backdrop_transparent = false;
     bool transition_defer_on = false;
+    giltui::ClickHold menu_click;   // a click in the Esc menu, until the mouse button is released
     bool awaiting_main_menu = false;
     bool front_drawing = false;   // a front-end screen is up and GiltUI draws it (game frames keep off the canvas)
     bool front_was_loading = false;
@@ -215,6 +239,9 @@ struct GiltUiState {
     std::string cc_step;           // the questionnaire's last screen (chargen_step)
     int cc_answers = 0;            // answers given in the questionnaire
     std::vector<std::string> cc_answer_buttons;  // per answer: its "CharWizBtn<n>" command name
+    std::string cc_answer_check;                 // the one that is a tick box ("Do not show help text."), if any
+    bool cc_skip_help = false;                   // ... was chosen: the help pages left are closed as they come
+    std::string cc_skipped;                      // the last page closed so
     Clock::time_point cc_last_answer_at{};       // when BLSE_MSG_CHARGEN_ANSWER last fired
     bool cc_has_last_answer = false;
     bool cc_name_input = false;    // GiltUI's name field (a BLSE input) is up
@@ -242,6 +269,8 @@ struct GiltUiState {
     int language_wait = 29;        // frames since the last try to read the game's files
     bool hide_vanilla_hud = true;
     int applied_hud_mask = 0;
+    bool applied_disc_list_hidden = false;
+    int cached_player_history = -1;
     bool dialog_open = false;
     bool vanilla_char_handoff = false;
     float vanilla_char_handoff_timer = 0.0f;
@@ -539,8 +568,17 @@ void sync_prop_highlight() {
 
 void apply_vanilla_hud_parts(int want_mask) {
     sync_prop_highlight();
-    if (!g.host || !BLSE_HOST_HAS(g.host, hide_game_hud_parts) || !g.host->hide_game_hud_parts) return;
-    if (!g.bridge.is_screen_active()) return;
+    if (!g.host || !g.bridge.is_screen_active()) return;
+    const bool want_hide_disc = (want_mask != 0) &&
+        BLSE_HOST_HAS(g.host, discipline_list) && g.host->discipline_list &&
+        BLSE_HOST_HAS(g.host, hide_discipline_list) && g.host->hide_discipline_list;
+    if (want_hide_disc != g.applied_disc_list_hidden &&
+        BLSE_HOST_HAS(g.host, hide_discipline_list) && g.host->hide_discipline_list) {
+        if (g.host->hide_discipline_list(g.host->context, want_hide_disc ? 1 : 0)) {
+            g.applied_disc_list_hidden = want_hide_disc;
+        }
+    }
+    if (!BLSE_HOST_HAS(g.host, hide_game_hud_parts) || !g.host->hide_game_hud_parts) return;
     if (want_mask == g.applied_hud_mask) return;
     if (g.host->hide_game_hud_parts(g.host->context, want_mask)) {
         g.applied_hud_mask = want_mask;
@@ -741,12 +779,35 @@ void read_selection_state(giltui::HudSnapshot& snap) {
     }
     g.hud.set_weapon_list(view);
 
+    int selected_rank = 0; // how many levels of the selected Discipline the character has
+    giltui::DisciplineListView dview;
+    if (BLSE_HOST_HAS(g.host, discipline_list) && g.host->discipline_list) {
+        BLSE_DisciplineList dl{};
+        dl.struct_size = sizeof(dl);
+        const bool have = g.host->discipline_list(g.host->context, &dl) != 0;
+        for (int i = 0; have && i < dl.count && i < BLSE_DISCIPLINE_LIST_MAX; ++i)
+            if (dl.entries[i].selected) selected_rank = dl.entries[i].level;
+        if (have && dl.open && dl.count > 0) {
+            dview.open = 1;
+            dview.count = (std::min)(static_cast<int>(dl.count), static_cast<int>(BLSE_DISCIPLINE_LIST_MAX));
+            dview.highlighted = dl.highlighted;
+            for (int i = 0; i < dview.count; ++i) {
+                std::snprintf(dview.entries[i].name, sizeof(dview.entries[i].name), "%s", dl.entries[i].name);
+                dview.entries[i].level = dl.entries[i].level;
+                dview.entries[i].usable = dl.entries[i].usable;
+            }
+        }
+    }
+    g.hud.set_discipline_list(dview);
+
     if (BLSE_HOST_HAS(g.host, selected_discipline) && g.host->selected_discipline) {
         char name[64] = {};
         int level = 0;
         if (g.host->selected_discipline(g.host->context, name, sizeof(name), &level)) {
             std::snprintf(snap.selected_disc, sizeof(snap.selected_disc), "%s", name);
-            snap.selected_disc_level = level;
+            // The game counts the powers of a Discipline from 0. One without separate powers always works at its full level.
+            const giltui::MenuCatalog& cat = g.menu.catalog();
+            snap.selected_disc_level = cat.discipline_has_powers(name) ? std::max(0, level) + 1 : selected_rank;
         }
     }
 }
@@ -761,6 +822,8 @@ void load_language_once() {
     g.language_wait = 0;
     load_language();
 }
+
+void sync_custom_cursor(bool on);
 
 void load_settings() {
     if (!g.host || !BLSE_HOST_HAS(g.host, ini_get) || !g.host->ini_get) return;
@@ -946,6 +1009,42 @@ void load_settings() {
     }
     g.menu.set_blur_strength(g.blur_strength);
     g.barter.set_blur_strength(g.blur_strength);
+    // A number between two limits; anything else, and a missing one, is 1.00.
+    const auto load_scale = [&](const char* section, const char* key, float lo, float hi) {
+        if (g.host->ini_get(g.host->context, GILTUI_NAME, section, key, buf, sizeof(buf), nullptr)) {
+            const float parsed = static_cast<float>(std::atof(buf));
+            return (parsed > 0.0f) ? std::clamp(parsed, lo, hi) : 1.0f;
+        }
+        if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set)
+            g.host->ini_set(g.host->context, GILTUI_NAME, section, key, "1.00");
+        return 1.0f;
+    };
+    giltui::BarLook look;
+    if (g.host->ini_get(g.host->context, GILTUI_NAME, "Bars", "style", buf, sizeof(buf), nullptr)) {
+        look.style = giltui::parse_bar_style(buf);
+    } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
+        g.host->ini_set(g.host->context, GILTUI_NAME, "Bars", "style", "vials");
+    }
+    look.health_length = load_scale("Bars", "health_length", 0.5f, 2.0f);
+    look.blood_length = load_scale("Bars", "blood_length", 0.5f, 2.0f);
+    look.other_length = load_scale("Bars", "other_length", 0.5f, 2.0f);
+    look.thickness = load_scale("Bars", "thickness", 0.5f, 2.0f);
+    constexpr const char* kColorKeys[4] = {"health_color", "blood_color", "feeding_color", "progress_color"};
+    for (int i = 0; i < 4; ++i) {
+        if (g.host->ini_get(g.host->context, GILTUI_NAME, "Bars", kColorKeys[i], buf, sizeof(buf), nullptr)) {
+            giltui::parse_rgb(buf, look.color[i]);
+        } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
+            char rgb[8];
+            std::snprintf(rgb, sizeof(rgb), "%06X", giltui::kBarColors[i]);
+            g.host->ini_set(g.host->context, GILTUI_NAME, "Bars", kColorKeys[i], rgb);
+        }
+    }
+    giltui::set_bar_look(look);
+    const float pointer = load_scale("Menu", "pointer_size", 0.75f, 3.0f);
+    if (pointer != g.pointer_size) {
+        g.pointer_size = pointer;
+        if (g.custom_cursor_shown) sync_custom_cursor(true);
+    }
     if (g.host->ini_get(g.host->context, GILTUI_NAME, "Creation", "enabled", buf, sizeof(buf), nullptr)) {
         g.creation_enabled = (std::strcmp(buf, "0") != 0);
     } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
@@ -966,6 +1065,42 @@ void load_settings() {
         g.console_enabled = (std::strcmp(buf, "0") != 0);
     } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
         g.host->ini_set(g.host->context, GILTUI_NAME, "Console", "enabled", "1");
+    }
+    if (!giltui::kControllerSupport) {
+        giltui::ControllerConfig off = g.pad.config();
+        off.mode = giltui::ControllerMode::Off;
+        g.pad.set_config(off);
+    } else {
+        giltui::ControllerConfig ccfg = g.pad.config();
+        if (g.host->ini_get(g.host->context, GILTUI_NAME, "Controller", "mode", buf, sizeof(buf), nullptr)) {
+            ccfg.mode = giltui::parse_controller_mode(buf);
+        } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
+            g.host->ini_set(g.host->context, GILTUI_NAME, "Controller", "mode", "full");
+        }
+        if (g.host->ini_get(g.host->context, GILTUI_NAME, "Controller", "deadzone", buf, sizeof(buf), nullptr)) {
+            const float parsed = static_cast<float>(std::atof(buf));
+            if (parsed >= 0.08f && parsed <= 0.45f) ccfg.deadzone = parsed;
+        } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
+            g.host->ini_set(g.host->context, GILTUI_NAME, "Controller", "deadzone", "0.22");
+        }
+        if (g.host->ini_get(g.host->context, GILTUI_NAME, "Controller", "look_sensitivity", buf, sizeof(buf), nullptr)) {
+            const float parsed = static_cast<float>(std::atof(buf));
+            if (parsed >= 0.25f && parsed <= 3.0f) ccfg.look_sensitivity = parsed;
+        } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
+            g.host->ini_set(g.host->context, GILTUI_NAME, "Controller", "look_sensitivity", "1.00");
+        }
+        if (g.host->ini_get(g.host->context, GILTUI_NAME, "Controller", "invert_y", buf, sizeof(buf), nullptr)) {
+            ccfg.invert_y = (std::strcmp(buf, "0") != 0);
+        } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
+            g.host->ini_set(g.host->context, GILTUI_NAME, "Controller", "invert_y", "0");
+        }
+        if (g.host->ini_get(g.host->context, GILTUI_NAME, "Controller", "steam_input_guard", buf, sizeof(buf), nullptr)) {
+            ccfg.steam_input_guard = (std::strcmp(buf, "0") != 0);
+        } else if (g.bridge.is_screen_active() && BLSE_HOST_HAS(g.host, ini_set) && g.host->ini_set) {
+            g.host->ini_set(g.host->context, GILTUI_NAME, "Controller", "steam_input_guard", "1");
+        }
+        g.pad.set_config(ccfg);
+        if (ccfg.mode == giltui::ControllerMode::Off) g.pad.release_all_gameplay(g.host);
     }
     if (g.host->ini_get(g.host->context, GILTUI_NAME, "Language", "language", buf, sizeof(buf), nullptr)) {
         g.language = buf;
@@ -1032,7 +1167,7 @@ void sync_console_pause_and_cursor(bool open) {
     } else {
         if (g.console_cursor_on) {
             g.console_cursor_on = false;
-            const bool keep_cursor = g.menu.is_open() || g.barter.is_modal() || g.dialog_cursor_on;
+            const bool keep_cursor = g.menu.is_open() || g.barter.is_modal() || g.dialog_cursor_on || g.cc_cursor_on;
             if (!keep_cursor && BLSE_HOST_HAS(g.host, hud_cursor) && g.host->hud_cursor) {
                 g.host->hud_cursor(g.host->context, 0);
             }
@@ -1185,10 +1320,8 @@ int desired_hud_parts_mask() {
     const int popup_part = (g.host && BLSE_HOST_HAS(g.host, sign_state) && g.host->sign_state) ? BLSE_HUD_PART_POPUP : 0;
     const int quest_part = BLSE_HUD_PART_QUEST_NOTICE;
     const int barter_part = (g.menu_enabled && g.host && BLSE_HOST_HAS(g.host, barter_state) && g.host->barter_state)
-        ? (BLSE_HUD_PART_BARTER | BLSE_HUD_PART_MONEY | BLSE_HUD_PART_USE_LOOT) : 0;
-    const int use_icon_part = g.hide_use_icons
-        ? (BLSE_HUD_PART_USE_ICON | BLSE_HUD_PART_USE_TALK | BLSE_HUD_PART_USE_GRAB)
-        : (BLSE_HUD_PART_USE_TALK | BLSE_HUD_PART_USE_GRAB);
+        ? (BLSE_HUD_PART_BARTER | BLSE_HUD_PART_MONEY) : 0;
+    const int use_icon_part = g.hide_use_icons ? kGiltUiUseIconPartsMask : 0;
     const int status_part = g.hide_status_notices ? BLSE_HUD_PART_STATUS_EFFECTS : 0;
     const int prog_part = (g.host && BLSE_HOST_HAS(g.host, hud_live_state) && g.host->hud_live_state)
         ? BLSE_HUD_PART_PROGRESS : 0;
@@ -1252,6 +1385,21 @@ void sync_dialog_cursor(bool want) {
         return;
     }
     if (g.host->hud_cursor(g.host->context, want ? 1 : 0) || !want) g.dialog_cursor_on = want;
+}
+
+// The creation screens hide or move away the game's own panels. When the game window gets the focus back, the
+// engine then finds no panel that needs the mouse, goes back to looking around and centres the mouse at every
+// frame: each click lands in the middle of the screen. BLSE's cursor mode keeps the game from doing that.
+void sync_creation_cursor(bool want) {
+    if (want == g.cc_cursor_on || !g.host || !BLSE_HOST_HAS(g.host, hud_cursor) || !g.host->hud_cursor) return;
+    if (!want && g.console.is_open()) {
+        // The open console keeps the cursor, as in sync_dialog_cursor.
+        g.cc_cursor_on = false;
+        g.console_cursor_on = true;
+        return;
+    }
+    // Turning it on fails while no level runs: the next frame tries again.
+    if (g.host->hud_cursor(g.host->context, want ? 1 : 0) || !want) g.cc_cursor_on = want;
 }
 
 void pick_dialog_reply(int index) {
@@ -1482,7 +1630,6 @@ std::string expand_mcm_command(const std::string& tmpl, const giltui::McmControl
     return out;
 }
 
-void sync_custom_cursor(bool on);
 
 void apply_mcm_event(const giltui::McmApplyEvent& ev) {
     if (!g.host || !ev.mod || !ev.control) return;
@@ -1707,9 +1854,26 @@ void BLSE_CALL on_remote_mcm_cmd(const char*, const void* payload, size_t size, 
 
 constexpr const char* kCustomCursorPath = "materials/giltui/cursor.cur";
 
+// The other cursor sizes; BLSE takes the picture a file has at its own size.
+constexpr int kPointerSizes[] = {24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 96, 112, 128, 144};
+
 void sync_custom_cursor(bool on) {
     if (!g.host || !g.bridge.is_screen_active() || !BLSE_HOST_HAS(g.host, hud_cursor_image) || !g.host->hud_cursor_image) return;
-    g.host->hud_cursor_image(g.host->context, on ? kCustomCursorPath : "");
+    g.custom_cursor_shown = on;
+    if (!on) {
+        g.host->hud_cursor_image(g.host->context, "");
+        return;
+    }
+    if (std::fabs(g.pointer_size - 1.0f) > 0.01f) {
+        const int system = std::clamp(GetSystemMetrics(SM_CXCURSOR), 32, 96); // what 1.00x is
+        const int want = static_cast<int>(std::lround(static_cast<float>(system) * g.pointer_size));
+        int best = kPointerSizes[0];
+        for (const int px : kPointerSizes) if (std::abs(px - want) < std::abs(best - want)) best = px;
+        char path[96];
+        std::snprintf(path, sizeof(path), "materials/giltui/cursor/%d.cur", best);
+        if (g.host->hud_cursor_image(g.host->context, path)) return;
+    }
+    g.host->hud_cursor_image(g.host->context, kCustomCursorPath);
 }
 
 void sync_pause_blur_fx(bool want) {
@@ -1960,6 +2124,25 @@ void press_front_button(int index) {
     press_menu_button(btn.path);
 }
 
+void drop_menu_click(const char* why) {
+    if (!g.menu_click.held()) return;
+    g.menu_click.cancel();
+    log_menu_click("click on button " + std::to_string(g.menu_click.index()) + " dropped before the mouse button was released: " + why);
+}
+
+// The Esc menu's clicked button, once the mouse button is up. Runs after the menu was drawn: front_view is this frame's.
+void run_menu_click() {
+    if (!g.menu_click.held()) return;
+    const int index = g.menu_click.index();
+    const auto& v = g.front_view;
+    if (v.mode != giltui::FrontView::Mode::Menu || !v.in_level) return drop_menu_click("the Esc menu is gone");
+    if (v.dialog_over || g.console.is_open() || g.mcm.is_open() || g.layout_editor.is_open()) return drop_menu_click("a window is open over the menu");
+    if (index < 0 || index >= static_cast<int>(v.buttons.size()) || v.buttons[static_cast<size_t>(index)].path != g.menu_click.path())
+        return drop_menu_click("the menu's buttons changed");
+    const int primary_vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if (g.menu_click.frame((GetAsyncKeyState(primary_vk) & 0x8000) != 0)) press_front_button(index);
+}
+
 // ---- Character creation (creation.h)
 constexpr const char* kCreationStage = "materials/giltui/creation/stage.jpg";
 constexpr const char* kCreationStageWide = "materials/giltui/creation/stage_wide.jpg";
@@ -2108,10 +2291,12 @@ void cc_read_wizard(giltui::CreationView& v) {
     // Deduplicate by action index <n> and keep the command name "CharWizBtn<n>" for menu_command.
     std::map<int, std::pair<std::string, std::string>> by_index;  // index -> (text, "CharWizBtn<n>")
     int child = 0;
+    std::string check;
     for (const auto& r : recs) {
         if (path_depth(r.path) != 1) continue;
         const int index = child++;
         if (r.cls == "TextEntry" && r.path == "Text" && !r.text.empty()) v.question = r.text;
+        if (r.cls == "CheckButton" && r.visible) check = r.path;
         if (str_starts(r.path, "CharWizBtn") && r.visible && !r.text.empty() &&
             (r.cls == "TextEntry" || r.kind == "button")) {
             const int btn_idx = std::atoi(r.path.c_str() + 10);
@@ -2130,6 +2315,14 @@ void cc_read_wizard(giltui::CreationView& v) {
         v.answers.push_back(kv.second.first);
         g.cc_answer_buttons.push_back(kv.second.second);
     }
+    g.cc_answer_check = check;
+    // A page of help has "Okay" and the tick box, the last one "Okay" alone.
+    if (g.cc_skip_help && v.answers.size() == (check.empty() ? 1u : 2u) && v.question != g.cc_skipped &&
+        BLSE_HOST_HAS(g.host, menu_command) && g.host->menu_command) {
+        g.cc_skipped = v.question;
+        g.host->menu_command(g.host->context, "character_creation", "", g.cc_answer_buttons[0].c_str());
+        g.cc_refresh = 0.0f;
+    }
     v.step = g.cc_step;
     v.confirm = str_starts(g.cc_step, "misc_popup");
     v.question_number = (g.cc_step.empty() || g.cc_step == "help_popup0") ? 0 : std::max(1, g.cc_answers);
@@ -2141,7 +2334,12 @@ size_t cc_read_sheet(giltui::CreationView& v, const giltui::UiViewport& vp) {
     std::string stats, base;
     for (const auto& r : recs) {
         if (r.cls == "CharEditStatsPanel") stats = r.path;
-        else if (r.cls == "CharEditCharPanel") base = r.path;
+        else if (r.cls == "CharEditCharPanel") {
+            base = r.path;
+            // The game's page for clan and history takes a change in only while it shows, and after the
+            // questionnaire the other page does: the points would stay those of the old history. (Both are off screen.)
+            if (!r.visible) g.host->menu_set_visible(g.host->context, "character", r.path.c_str(), 1);
+        }
     }
     g.cc_sheet_page = stats;
     g.cc_base_page = base;
@@ -2272,6 +2470,7 @@ void cc_enter() {
 
 void cc_leave() {
     g.cc_drawing = false;
+    sync_creation_cursor(false);
     if (g.mcm.is_open()) g.mcm.close();
     g.creation.close_esc_menu();
     cc_focus_name(false);
@@ -2284,6 +2483,9 @@ void cc_leave() {
     g.cc_sheet_page.clear();
     g.cc_base_page.clear();
     g.cc_answer_buttons.clear();
+    g.cc_answer_check.clear();
+    g.cc_skip_help = false;
+    g.cc_skipped.clear();
     g.cc_info_sent.clear();
     g.cc_sheet_refresh = -1.0f;
     g.cc_view = giltui::CreationView{};
@@ -2299,6 +2501,11 @@ void cc_press(const std::string& path) {
 void cc_sheet_command(const char* command) {
     if (!g.cc_sheet_page.empty() && g.host->menu_command)
         g.host->menu_command(g.host->context, "character", g.cc_sheet_page.c_str(), command);
+}
+
+void cc_base_command(const char* command) {
+    if (!g.cc_base_page.empty() && g.host->menu_command)
+        g.host->menu_command(g.host->context, "character", g.cc_base_page.c_str(), command);
 }
 
 // Points the game's sheet at a trait, as the mouse over its row does: the row's group is set (BLSE
@@ -2332,7 +2539,10 @@ void cc_execute(const giltui::CreationAction& a) {
         case K::Answer: {
             if (a.value >= 1 && a.value <= static_cast<int>(g.cc_answer_buttons.size()) &&
                 !g.cc_answer_buttons[static_cast<size_t>(a.value - 1)].empty()) {
-                const std::string& cmd = g.cc_answer_buttons[static_cast<size_t>(a.value - 1)];
+                // The game takes no command for a tick box, and does not heed it either: GiltUI does what it says.
+                const bool tick_box = g.cc_answer_buttons[static_cast<size_t>(a.value - 1)] == g.cc_answer_check;
+                if (tick_box) g.cc_skip_help = true;
+                const std::string cmd = g.cc_answer_buttons[tick_box ? 0 : static_cast<size_t>(a.value - 1)];
                 // VCharWizardUI::OnCommand("CharWizBtn<n>") invokes ProcessPopUp(n) directly for both
                 // questionnaire questions and yes/no pop-ups, independent of key bindings or KeyLookup gaps.
                 if (BLSE_HOST_HAS(g.host, menu_command) && g.host->menu_command &&
@@ -2363,7 +2573,7 @@ void cc_execute(const giltui::CreationAction& a) {
             std::sort(combos.begin(), combos.end());
             const size_t which = a.kind == K::Clan ? 0 : (a.kind == K::Gender ? 1 : 2);
             if (which < combos.size()) cc_press(combos[which].second + "/#0/#0/" + a.arg);
-            if (a.kind == K::Clan) g.cc_sheet_refresh = 0.3f;  // the discipline rows follow the clan (after the game took it)
+            if (a.kind == K::Clan || a.kind == K::Gender) g.cc_sheet_refresh = 0.25f;  // rebuild history combo & discipline rows
             g.cc_poll_timer = 0.15f;
             g.cc_refresh = 0.0f;
             break;
@@ -2434,6 +2644,7 @@ void cc_execute(const giltui::CreationAction& a) {
             if (!a.arg.empty()) cc_select_trait(a.arg);
             break;
         case K::Step:
+            if (a.value == giltui::CreationUI::kIdentity) cc_base_command("refresh"); // histories for current clan/gender (after questionnaire, CharEditCharPanel was never shown)
             if (a.value == giltui::CreationUI::kTraits) cc_sheet_command("refresh");  // rows of the clan chosen
             // The Appearance step is Advanced Character Creation's studio; any other step closes it.
             if (a.value == giltui::CreationUI::kAppearance && g.acc_present && !g.acc_open) cc_tell_acc("appearance");
@@ -2484,6 +2695,7 @@ bool cc_frame(float dt) {
     verify_fonts_once();
     g.menu.force_close_for_game_event();
     sync_dialog_cursor(false);
+    sync_creation_cursor(!g.acc_open);  // the appearance studio is another mod's: it handles the mouse itself
 
     giltui::UiViewport vp = current_viewport();
     if (mode != g.cc_last_mode) {
@@ -2526,6 +2738,7 @@ bool cc_frame(float dt) {
         if (g.cc_sheet_refresh >= 0.0f) {
             g.cc_sheet_refresh -= dt;
             if (g.cc_sheet_refresh < 0.0f) {
+                cc_base_command("refresh");
                 cc_sheet_command("refresh");
                 g.cc_refresh = 0.0f;
             }
@@ -2587,6 +2800,16 @@ void BLSE_CALL on_chargen_event(const char* topic, const void* payload, size_t s
     } else if (std::strcmp(topic, BLSE_MSG_CHARGEN_FINISHED) == 0 || std::strcmp(topic, BLSE_MSG_CHARGEN_CANCELLED) == 0) {
         g.cc_session = false;
     } else {
+        if (std::strcmp(topic, BLSE_MSG_CHARGEN_CLAN) == 0 || std::strcmp(topic, BLSE_MSG_CHARGEN_GENDER) == 0) {
+            // After the questionnaire, CharEditCharPanel's own 1s timer was never started because the game opened
+            // CharEditStatsPanel directly. Refreshing CharEditCharPanel right after the clan/gender update rebuilds
+            // its History combobox for the newly chosen clan/gender.
+            g.cc_sheet_refresh = 0.05f;
+        } else if (std::strcmp(topic, BLSE_MSG_CHARGEN_HISTORY) == 0 && a[0]) {
+            const int hid = std::atoi(a);
+            g.cached_player_history = hid;
+            g.menu.set_player_history(hid);
+        }
         g.cc_refresh = 0.0f;  // a choice on the sheet: read it again now
         g.cc_poll_timer = std::min(g.cc_poll_timer, 0.1f);
     }
@@ -2875,6 +3098,337 @@ void sync_head_bob(bool on) {
 void sync_mouse_move();
 bool popup_waits_for_frame();
 void screen_frame(float dt);
+void press_front_button(int idx);
+
+void route_pad_to_mcm(const giltui::PadFrameEvents& ev) {
+    auto send = [&](const char* k) {
+        g.mcm.on_key(k);
+        g.pad.mark_pad_action_dispatched();
+    };
+    if (ev.nav_up)    send("uparrow");
+    if (ev.nav_down)  send("downarrow");
+    if (ev.nav_left)  send("leftarrow");
+    if (ev.nav_right) send("rightarrow");
+    if (ev.a)         send("enter");
+    if (ev.b)         send("ESCAPE");
+    if (ev.lb)        send("q");
+    if (ev.rb)        send("tab");
+    if (ev.x)         send("r");
+}
+
+HWND game_window() {
+    HWND w = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND h, LPARAM p) -> BOOL {
+        RECT r{};
+        if (!IsWindowVisible(h) || !GetClientRect(h, &r) || r.right < 300) return TRUE; // a helper window of a driver
+        *reinterpret_cast<HWND*>(p) = h;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&w));
+    return w;
+}
+
+void post_pointer_button(HWND w, bool down) {
+    POINT p{};
+    GetCursorPos(&p);
+    ScreenToClient(w, &p);
+    PostMessageA(w, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, down ? MK_LBUTTON : 0, MAKELPARAM(p.x, p.y));
+}
+
+// The game's own windows (Load, Save, Options, a computer) know no focus GiltUI could move: either stick moves the
+// pointer there, and A presses what it is on.
+void pad_drives_pointer(const giltui::PadFrameEvents& ev, float dt) {
+    const HWND w = game_window();
+    if (!w || GetForegroundWindow() != w) return;
+    if (ev.a && !g.pad_click) {
+        post_pointer_button(w, true);
+        g.pad_click = true;
+        g.pad.mark_pad_action_dispatched();
+    }
+    const float sx = std::fabs(ev.lx) > std::fabs(ev.rx) ? ev.lx : ev.rx, sy = std::fabs(ev.ly) > std::fabs(ev.ry) ? ev.ly : ev.ry;
+    if (sx == 0.0f && sy == 0.0f) return;
+    RECT r{};
+    POINT p{};
+    if (!GetClientRect(w, &r) || !GetCursorPos(&p)) return;
+    const float speed = 1.1f * static_cast<float>(r.bottom) * dt; // a little more than the window's height in a second
+    g.pad_cursor_x += sx * std::fabs(sx) * speed;
+    g.pad_cursor_y -= sy * std::fabs(sy) * speed;
+    const int dx = static_cast<int>(g.pad_cursor_x), dy = static_cast<int>(g.pad_cursor_y);
+    if (!dx && !dy) return;
+    g.pad_cursor_x -= static_cast<float>(dx);
+    g.pad_cursor_y -= static_cast<float>(dy);
+    ScreenToClient(w, &p);
+    p.x = std::clamp<LONG>(p.x + dx, 0, std::max<LONG>(0, r.right - 1));
+    p.y = std::clamp<LONG>(p.y + dy, 0, std::max<LONG>(0, r.bottom - 1));
+    const LPARAM at = MAKELPARAM(p.x, p.y);
+    ClientToScreen(w, &p);
+    g.pad_cursor_quiet = 0.15f;
+    SetCursorPos(p.x, p.y);
+    PostMessageA(w, WM_MOUSEMOVE, g.pad_click ? MK_LBUTTON : 0, at);
+}
+
+void deliver_hover(const char* id);
+
+// Asks the controller for this frame while a screen may be open. The pointer's button goes up when A does, and a
+// mouse that moves takes over from the controller.
+giltui::PadFrameEvents poll_pad(float dt, bool pointer_free) {
+    const giltui::PadFrameEvents ev = g.pad.poll_frame(dt);
+    if (g.pad_click && !(ev.buttons & giltui::pad_btn::kA)) {
+        if (const HWND w = game_window()) post_pointer_button(w, false);
+        g.pad_click = false;
+    }
+    POINT p{};
+    if (pointer_free && giltui::current_input_mode() == giltui::InputMode::Gamepad && GetCursorPos(&p)) {
+        // A hand on the mouse moves it in frame after frame; the game puts the pointer somewhere else in one.
+        const bool moved = p.x != g.pad_cursor_last.x || p.y != g.pad_cursor_last.y;
+        g.pad_cursor_last = p;
+        if (moved && g.pad_cursor_quiet <= 0.0f) {
+            const auto now = Clock::now();
+            if (std::chrono::duration<float>(now - g.pad_cursor_moved).count() > 0.25f) g.pad_cursor_moves = 0;
+            g.pad_cursor_moved = now;
+            if (++g.pad_cursor_moves >= 4) {
+                g.pad_cursor_moves = 0;
+                g.pad.notify_real_kb_mouse(false, true);
+            }
+        }
+    }
+    if (g.pad_hover_kept && giltui::current_input_mode() != giltui::InputMode::Gamepad) {
+        g.pad_hover_kept = false;
+        deliver_hover(g.pad_hover_id.c_str());
+    }
+    return ev;
+}
+
+// One of the game's own screens is open during play and GiltUI draws nothing.
+void dispatch_pad_game_screen(float dt) {
+    g.pad.release_all_gameplay(g.host);
+    if (g.console.is_open()) return;
+    const giltui::PadFrameEvents ev = poll_pad(dt, true);
+    if (!ev.connected) return;
+    pad_drives_pointer(ev, dt);
+    if ((ev.b || ev.start) && BLSE_HOST_HAS(g.host, press_key) && g.host->press_key) {
+        g.host->press_key(g.host->context, "ESCAPE", BLSE_KEY_TAP);
+        g.pad.mark_pad_action_dispatched();
+    }
+}
+
+void dispatch_pad_ui_frame(float dt) {
+    if (!g.enabled || g.console.is_open()) {
+        g.pad.release_all_gameplay(g.host);
+        return;
+    }
+    const giltui::PadFrameEvents ev = poll_pad(dt, true);
+    if (!ev.connected) {
+        g.pad.release_all_gameplay(g.host);
+        return;
+    }
+    if (g.cc_drawing) {
+        g.pad.release_all_gameplay(g.host);
+        if (g.transition.is_closing()) return;
+        if (g.mcm.is_open()) {
+            route_pad_to_mcm(ev);
+            sync_esc_block();
+            return;
+        }
+        if (g.cc_name_focus) {
+            if (ev.b || ev.start) { cc_focus_name(false); g.pad.mark_pad_action_dispatched(); }
+            return;
+        }
+        auto send_cc = [&](const char* k) {
+            cc_execute(g.creation.on_key(k));
+            g.pad.mark_pad_action_dispatched();
+        };
+        if (ev.start)     send_cc("ESCAPE");
+        else if (ev.b)    send_cc(g.creation.esc_menu_open() ? "ESCAPE" : "q");
+        if (ev.nav_up)    send_cc("uparrow");
+        if (ev.nav_down)  send_cc("downarrow");
+        if (ev.nav_left)  send_cc("leftarrow");
+        if (ev.nav_right) send_cc("rightarrow");
+        if (ev.a)         send_cc("enter");
+        if (ev.x)         send_cc("r");
+        if (ev.y)         send_cc("f");
+        if (ev.lb)        send_cc("q");
+        if (ev.rb)        send_cc("e");
+        return;
+    }
+    if (g.front_drawing) {
+        g.pad.release_all_gameplay(g.host);
+        if (g.transition.is_closing()) return;
+        if (g.layout_editor.is_open()) {
+            if (ev.b) { g.layout_editor.on_key("ESCAPE"); g.pad.mark_pad_action_dispatched(); }
+            sync_mcm_esc_block(g.mcm.is_open() || g.layout_editor.is_open());
+            return;
+        }
+        if (g.mcm.is_open()) {
+            route_pad_to_mcm(ev);
+            sync_mcm_esc_block(g.mcm.is_open() || g.layout_editor.is_open());
+            return;
+        }
+        if (g.front_view.mode == giltui::FrontView::Mode::Menu) {
+            if (!g.front_view.dialog_over) {
+                const int n = static_cast<int>(g.front_view.buttons.size());
+                if (ev.nav_up)   { g.front.on_key("uparrow", n);   g.pad.mark_pad_action_dispatched(); }
+                if (ev.nav_down) { g.front.on_key("downarrow", n); g.pad.mark_pad_action_dispatched(); }
+                if (ev.a) {
+                    const int pick = g.front.on_key("enter", n);
+                    if (pick >= 0) { press_front_button(pick); g.pad.mark_pad_action_dispatched(); }
+                }
+                if ((ev.b || ev.start) && g.front_view.in_level &&
+                    BLSE_HOST_HAS(g.host, press_key) && g.host->press_key) {
+                    g.host->press_key(g.host->context, "ESCAPE", BLSE_KEY_TAP);
+                    g.pad.mark_pad_action_dispatched();
+                }
+            } else if (!g.front_dlg_screen.empty()) {
+                // A question is answered at once; in the lists and the options A clicks and X is the main button.
+                const bool question = g.front_dlg_screen == "confirm" || g.front_dlg_screen == "notice";
+                const bool yes = question ? ev.a : ev.x;
+                if (yes || ev.b) {
+                    g.pending_dlg_key = {g.front_dlg_screen, yes};
+                    g.pad.mark_pad_action_dispatched();
+                } else if (!question) {
+                    pad_drives_pointer(ev, dt);
+                }
+            }
+        }
+    }
+}
+
+void dispatch_pad_screen_frame(float dt, const giltui::DialogView& dview, bool game_suppressed) {
+    if (!g.enabled || g.console.is_open()) {
+        g.pad.release_all_gameplay(g.host);
+        return;
+    }
+    const giltui::PadFrameEvents ev = poll_pad(dt, g.menu.is_open() || g.barter.is_modal() || dview.active);
+    if (!ev.connected) {
+        g.pad.release_all_gameplay(g.host);
+        return;
+    }
+
+    // 1. Layout editor
+    if (g.layout_editor.is_open()) {
+        g.pad.release_all_gameplay(g.host);
+        if (ev.b) { g.layout_editor.on_key("ESCAPE"); g.pad.mark_pad_action_dispatched(); }
+        sync_mcm_esc_block(g.mcm.is_open() || g.layout_editor.is_open());
+        return;
+    }
+
+    // 2. Modal Barter / Shop / QuickLoot
+    if (g.barter.is_modal()) {
+        g.pad.release_all_gameplay(g.host);
+        auto send_b = [&](const char* k) {
+            g.barter.on_key_down(k, "menu");
+            g.pad.mark_pad_action_dispatched();
+        };
+        if (ev.nav_up)    send_b("uparrow");
+        if (ev.nav_down)  send_b("downarrow");
+        if (ev.a)         send_b("e");
+        if (ev.x)         send_b("r");
+        if (ev.y)         send_b("q");
+        if (ev.b)         send_b("ESCAPE");
+        if (ev.lb || ev.rb) { g.barter.toggle_side(); g.pad.mark_pad_action_dispatched(); }
+        if (ev.lt_edge)     { g.barter.step_category(-1); g.pad.mark_pad_action_dispatched(); }
+        if (ev.rt_edge)     { g.barter.step_category(+1); g.pad.mark_pad_action_dispatched(); }
+        if (std::fabs(ev.rx) > 0.05f || std::fabs(ev.ry) > 0.05f) {
+            g.barter.rotate_scene(ev.rx * 120.0f * dt, -ev.ry * 80.0f * dt);
+        }
+        return;
+    }
+
+    // 3. Unified Menu Suite (Tween, Inventory, Character, Journal, Upgrades, Inspect Book Reader)
+    if (g.menu.is_open()) {
+        g.pad.release_all_gameplay(g.host);
+        auto send_m = [&](const char* k) {
+            g.menu.on_key_down(k, "menu");
+            g.pad.mark_pad_action_dispatched();
+        };
+        if (ev.lb)        { g.menu.step_tab(-1); g.pad.mark_pad_action_dispatched(); }
+        if (ev.rb)        { g.menu.step_tab(+1); g.pad.mark_pad_action_dispatched(); }
+        if (ev.lt_edge)   { g.menu.step_subtab(-1); g.pad.mark_pad_action_dispatched(); }
+        if (ev.rt_edge)   { g.menu.step_subtab(+1); g.pad.mark_pad_action_dispatched(); }
+        if (ev.nav_up)    send_m("uparrow");
+        if (ev.nav_down)  send_m("downarrow");
+        if (ev.nav_left)  send_m("leftarrow");
+        if (ev.nav_right) send_m("rightarrow");
+        if (ev.a)         send_m("enter");
+        if (ev.x)         send_m("r");
+        g.menu.set_list_held((ev.buttons & giltui::pad_btn::kY) != 0);
+        if (ev.y)         send_m("f");
+        if (ev.b)         send_m("ESCAPE");
+        if (ev.back)      send_m("TAB");
+        if (std::fabs(ev.ry) > 0.08f) {
+            if (g.menu.is_inspect_modal_open()) {
+                g.menu.scroll_modal(-ev.ry * 480.0f * dt);
+            } else if (g.menu.active_tab() == giltui::MenuTab::Journal && g.menu.journal_filter() == giltui::JournalFilter::Letters) {
+                g.menu.scroll_letter(-ev.ry * 480.0f * dt);
+            } else if (g.menu.is_scene_active()) {
+                g.menu.rotate_scene(ev.rx * 120.0f * dt, -ev.ry * 80.0f * dt);
+            }
+        } else if (std::fabs(ev.rx) > 0.08f && g.menu.is_scene_active()) {
+            g.menu.rotate_scene(ev.rx * 120.0f * dt, 0.0f);
+        }
+        return;
+    }
+
+    // 4. Dialogue box
+    if (dview.active) {
+        g.pad.release_all_gameplay(g.host);
+        if (ev.nav_up)   { g.dialog.on_key("uparrow");   g.pad.mark_pad_action_dispatched(); }
+        if (ev.nav_down) { g.dialog.on_key("downarrow"); g.pad.mark_pad_action_dispatched(); }
+        if (ev.a) {
+            const int pick = g.dialog.on_key("enter");
+            if (pick >= 0) {
+                pick_dialog_reply(pick == giltui::DialogPanel::kSkip ? -2 : pick);
+                g.pad.mark_pad_action_dispatched();
+            }
+        } else if (ev.b) {
+            const int pick = g.dialog.on_key("escape");
+            if (pick == giltui::DialogPanel::kSkip) {
+                pick_dialog_reply(-2);
+                g.pad.mark_pad_action_dispatched();
+            }
+        }
+        return;
+    }
+
+    // 5. World note or tutorial popup (CSignUI)
+    if (g.note_open || g.hud.tutorial_popup_visible()) {
+        g.pad.release_all_gameplay(g.host);
+        if (ev.a || ev.b) {
+            if (BLSE_HOST_HAS(g.host, close_sign) && g.host->close_sign) g.host->close_sign(g.host->context); // a note or a popup
+            if (g.note_open) {
+                g.note_open = false;
+                g.hud.set_note_open(false);
+                sync_esc_block();
+            }
+            g.pad.mark_pad_action_dispatched();
+        }
+        return;
+    }
+
+    // 6. Hover QuickLoot shortcuts while aiming at a container
+    if (g.barter.is_active() && !g.barter.is_modal()) {
+        if (ev.dpad_up)   { g.barter.on_key_down("mwheelup", "game");   g.pad.mark_pad_action_dispatched(); }
+        if (ev.dpad_down) { g.barter.on_key_down("mwheeldown", "game"); g.pad.mark_pad_action_dispatched(); }
+        if (ev.x)         { g.barter.on_key_down("r", "game");          g.pad.mark_pad_action_dispatched(); return; }
+        if (ev.y)         { g.barter.on_key_down("q", "game");          g.pad.mark_pad_action_dispatched(); return; }
+    }
+
+    // 7. Gameplay: open Tween Menu (Back) / Pause Menu (Start) / movement, camera & combat
+    const bool can_play = (g.bridge.snapshot().in_level != 0) && g.open_game_menus.empty() && !game_suppressed;
+    if (ev.back && can_play && g.menu_enabled && !g.dialog_open && !g.dialog_live) {
+        g.pad.release_all_gameplay(g.host);
+        g.menu.open(giltui::MenuTab::Tween);
+        g.pad.mark_pad_action_dispatched();
+        return;
+    }
+    if (ev.start && BLSE_HOST_HAS(g.host, press_key) && g.host->press_key) {
+        g.pad.release_all_gameplay(g.host);
+        g.host->press_key(g.host->context, "ESCAPE", BLSE_KEY_TAP);
+        g.pad.mark_pad_action_dispatched();
+        return;
+    }
+
+    g.pad.update_gameplay(g.host, ev, dt, can_play);
+}
 
 void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*) {
     if (!g.bridge.is_screen_active()) return;
@@ -2890,8 +3444,13 @@ void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*)
     g.last_ui_frame = now;
     g.has_last_ui_frame = true;
     if (dt < 0.0f || dt > 0.25f) dt = 1.0f / 60.0f;
+    if (g.pad_cursor_quiet > 0.0f) g.pad_cursor_quiet -= dt;
 
-    if (cc_frame(dt)) return;
+    if (cc_frame(dt)) {
+        drop_menu_click("character creation is open");
+        dispatch_pad_ui_frame(dt);
+        return;
+    }
 
     giltui::FrontView v;
     if (front_on()) {
@@ -3020,6 +3579,7 @@ void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*)
         g.front_dlg_rect = {};
     }
     if (v.mode == giltui::FrontView::Mode::None) {
+        drop_menu_click("the Esc menu is gone");
         g.pending_dlg_key = {};
         if (g.mcm.is_open()) close_mcm();
         sync_pause_blur_fx(false);
@@ -3090,6 +3650,8 @@ void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*)
     if (g.console.is_visible()) g.console.update_and_draw(g.canvas, build_console_context(), dt);
     g.transition.update_and_draw(g.canvas, dt);
     g.canvas.end_frame();
+    dispatch_pad_ui_frame(dt);
+    run_menu_click();
 }
 
 // The game's own dialogs (Load / Save Game, "Are you sure?", message boxes, Options) take GiltUI's
@@ -3152,6 +3714,7 @@ void BLSE_CALL on_menu_opened(const char*, const void* payload, size_t size, voi
     char name[64] = {};
     if (giltui::parse_nul_field(payload, size, 1, name, sizeof(name)) && name[0]) {
         g.front_dlg_rect = {}; // a new window: look at it at once
+        drop_menu_click("a game screen opened"); // also one that is closed again before the next frame
         if (std::strcmp(name, "loading") == 0) {
             pick_loading_picture(); // a new picture for each load
             g.awaiting_main_menu = false;
@@ -3263,6 +3826,10 @@ void BLSE_CALL on_key_down(const char*, const void* payload, size_t size, void*)
     char key[64] = {}, ctx[32] = {};
     giltui::parse_nul_field(payload, size, 0, key, sizeof(key));
     giltui::parse_nul_field(payload, size, 1, ctx, sizeof(ctx));
+    // Steam Input double-input guard & dynamic hint mode switch back to Keyboard/Mouse.
+    if (std::strcmp(ctx, "text") != 0 && g.pad.notify_real_kb_mouse(true, false)) {
+        return;
+    }
     if (g.cc_drawing) {
         if (g.transition.is_closing()) return;
         if (g.mcm.is_open()) {
@@ -3377,6 +3944,7 @@ void BLSE_CALL on_hud_click(const char*, const void* payload, size_t size, void*
         if (g.front_drawing) log_menu_click("click dropped: GiltUI's console is open");
         return;
     }
+    g.pad.notify_real_kb_mouse(false, true);
     char id[64] = {}, btn[32] = {}, xs[32] = {}, ys[32] = {};
     giltui::parse_nul_field(payload, size, 0, id, sizeof(id));
     giltui::parse_nul_field(payload, size, 1, btn, sizeof(btn));
@@ -3415,7 +3983,13 @@ void BLSE_CALL on_hud_click(const char*, const void* payload, size_t size, void*
             return;
         }
         const int b = g.front.on_hud_click(id);
-        if (b >= 0 && _stricmp(btn, "MOUSE1") == 0) press_front_button(b);
+        if (b >= 0 && _stricmp(btn, "MOUSE1") == 0) {
+            if (g.front_view.in_level && b < static_cast<int>(g.front_view.buttons.size())) {
+                g.menu_click.click(b, g.front_view.buttons[static_cast<size_t>(b)].path);
+            } else {
+                press_front_button(b);
+            }
+        }
         return;
     }
     if (g.barter.is_modal()) {
@@ -3446,6 +4020,17 @@ void BLSE_CALL on_hud_hover(const char*, const void* payload, size_t size, void*
     if (!g.bridge.is_screen_active() || g.console.is_open()) return;
     char id[64] = {};
     giltui::parse_nul_field(payload, size, 0, id, sizeof(id));
+    // Rows that scroll past a resting pointer do not take the highlight from the controller.
+    if (giltui::current_input_mode() == giltui::InputMode::Gamepad && g.pad_cursor_quiet <= 0.0f) {
+        g.pad_hover_id = id;
+        g.pad_hover_kept = true;
+        return;
+    }
+    g.pad_hover_kept = false;
+    deliver_hover(id);
+}
+
+void deliver_hover(const char* id) {
     if (g.cc_drawing) {
         if (g.mcm.is_open()) g.mcm.on_hud_hover(id);
         else cc_execute(g.creation.on_hud_hover(id));
@@ -3674,6 +4259,7 @@ void screen_frame(float dt) {
     if (!g.barter.is_active()) g.barter.tick_idle(dt);
 
     if (!g.enabled) {
+        g.pad.release_all_gameplay(g.host);
         g.menu.force_close_for_game_event();
         g.barter.force_close();
         g.canvas.clear_all();
@@ -3695,6 +4281,7 @@ void screen_frame(float dt) {
     const giltui::HudSnapshot& snap = g.bridge.snapshot();
     bool show_hud = (snap.in_level != 0) || g.hud.demo_mode() || g.menu.is_open();
     if (!show_hud) {
+        g.pad.release_all_gameplay(g.host);
         if (g.transition.active()) {
             giltui::UiViewport vp = current_viewport();
             g.canvas.begin_frame(vp);
@@ -3727,6 +4314,7 @@ void screen_frame(float dt) {
         g.transition.update_and_draw(g.canvas, dt);
         g.canvas.end_frame();
         sync_dialog_cursor(true);
+        dispatch_pad_screen_frame(dt, giltui::DialogView{}, false);
         return;
     }
 
@@ -3769,6 +4357,8 @@ void screen_frame(float dt) {
             g.barter.sync_state(bst);
             if (g.barter.is_modal()) {
                 sync_dialog_cursor(false);
+                giltui::DialogView empty_dview;
+                dispatch_pad_screen_frame(dt, empty_dview, game_suppressed);
                 g.canvas.begin_frame(vp);
                 if (g.barter.is_quickloot()) {
                     // Compact QuickLoot floats over the live world & unobtrusive HUD
@@ -3812,6 +4402,7 @@ void screen_frame(float dt) {
     if (!g.open_game_menus.empty() && !g.hud.demo_mode() && !allow_hud_during_quick_hold) {
         const bool only_dialog = g.open_game_menus.size() == 1 && g.open_game_menus.count("dialog") != 0;
         if (only_dialog && (dview.active || g.dialog.visible())) {
+            dispatch_pad_screen_frame(dt, dview, game_suppressed);
             g.canvas.begin_frame(vp);
             g.dialog.update_and_draw(g.canvas, dview, dt);
             if (g.console.is_visible()) g.console.update_and_draw(g.canvas, build_console_context(), dt);
@@ -3820,6 +4411,7 @@ void screen_frame(float dt) {
             sync_dialog_cursor(dview.active && g.dialog.wants_cursor());
             return;
         }
+        dispatch_pad_game_screen(dt);
         sync_dialog_cursor(false);
         if (g.transition.active()) {
             g.canvas.begin_frame(vp);
@@ -3911,7 +4503,11 @@ void screen_frame(float dt) {
         bool stealth_kill = false;
         bool npc_target = false;
         bool aiming_sights = false;
+        bool scoped_zoom = false;
+        bool ironsights_ads = false;
         bool third_person = false, game_crosshair = false;
+        bool tp_crosshair = false;
+        float tp_x = 0.5f, tp_y = 0.5f;
         giltui::FeedingBarView fv;
         giltui::ProgressBarView pv;
         const giltui::PickupPromptView no_prompt;
@@ -3923,6 +4519,17 @@ void screen_frame(float dt) {
             if (g.host->hud_live_state(g.host->context, &ls)) {
                 third_person = ls.third_person != 0;
                 game_crosshair = ls.crosshair != 0;
+                if (BLSE_HOST_HAS(g.host, discipline_list)) {
+                    tp_crosshair = ls.tp_crosshair != 0;
+                    tp_x = ls.tp_crosshair_x;
+                    tp_y = ls.tp_crosshair_y;
+                    scoped_zoom = ls.scoped_zoom != 0;
+                    ironsights_ads = ls.ironsights_ads != 0;
+                    if (ls.player_history != g.cached_player_history) {
+                        g.cached_player_history = ls.player_history;
+                        g.menu.set_player_history(ls.player_history);
+                    }
+                }
                 // Show crosshair interactable ring on doors, containers, pickups, props, switches, and
                 // stealth-kill assassination targets (19=stealth_succeed, 20=stealth_chance),
                 // explicitly excluding talkable NPCs (CHudUseIcon 14=Talk_Female, 15=Talk_Male).
@@ -4163,13 +4770,15 @@ void screen_frame(float dt) {
         }
         g.hud.set_interactable(interactable, stealth_kill, npc_target);
         g.hud.set_aiming_sights(aiming_sights);
-        g.hud.set_view(third_person, game_crosshair);
+        g.hud.set_scope_zoom(scoped_zoom, ironsights_ads);
+        g.hud.set_view(third_person, game_crosshair, tp_crosshair, tp_x, tp_y);
         g.hud.set_feeding_state(fv);
         g.hud.set_progress_bar(pv);
         g.hud.set_pickup_prompt(*prompt);
         g.hud.set_status_effects(std::move(status_effects));
     }
 
+    dispatch_pad_screen_frame(dt, dview, game_suppressed);
     g.canvas.begin_frame(vp);
     if (g.menu.is_open()) {
         g.menu.set_active_weapon_ammo(live.weapon_class, live.ammo_clip, live.ammo_mag_size, live.ammo_reserve);
@@ -4468,6 +5077,7 @@ void BLSE_CALL on_level_init(const char*, const void* payload, size_t size, void
     install_item_drop_hook();
     check_melee_stacking();
     g.applied_hud_mask = 0;
+    g.applied_disc_list_hidden = false;
     g.awaiting_main_menu = false;
     g.dialog_open = false;
     g.vanilla_char_handoff = false;
@@ -4531,6 +5141,8 @@ void BLSE_CALL on_level_init(const char*, const void* payload, size_t size, void
 // `_restart`: the game's Python starts empty again.
 void BLSE_CALL on_engine_restart(const char*, const void*, size_t, void*) {
     g.cc_poll_ready = false;
+    g.applied_disc_list_hidden = false;
+    g.pad.release_all_gameplay(g.host);
     g_sign_start_tried = false; // vampire.dll is new
     g_melee_check_tried = false;
     g_item_touch_tried = false;
@@ -4540,6 +5152,8 @@ void BLSE_CALL on_engine_restart(const char*, const void*, size_t, void*) {
 
 void BLSE_CALL on_level_shutdown(const char*, const void*, size_t, void*) {
     g.applied_hud_mask = 0;
+    g.applied_disc_list_hidden = false;
+    g.pad.release_all_gameplay(g.host);
     g.prop_hl_synced = false;
     g.prop_hl_on = false;
     g.pickup_cache.valid = false;
@@ -4549,6 +5163,7 @@ void BLSE_CALL on_level_shutdown(const char*, const void*, size_t, void*) {
     g.pending_dlg_key = {};
     g.dialog_open = false;
     g.dialog_cursor_on = false; // BLSE ends cursor mode with the level
+    g.cc_cursor_on = false;
     g.dialog_live = false;
     g.dialog_demo = false;
     g.dialog.reset();
@@ -4618,7 +5233,7 @@ void BLSE_CALL on_new_game(const char*, const void*, size_t, void*) {
 void BLSE_CALL on_chargen_finished(const char*, const void* payload, size_t size, void*) {
     if (!g.bridge.is_world_active()) return;
     // Field 3 of BLSE_MSG_CHARGEN_FINISHED is the character's name.
-    char cname[48] = {};
+    char cname[128] = {};
     if (giltui::parse_nul_field(payload, size, 3, cname, sizeof(cname)) && cname[0]) {
         g.menu_world.handle_chargen_finished(cname);
     }
@@ -4798,12 +5413,7 @@ void BLSE_CALL cmd_cc(int argc, const char* const* argv, const char*, void*) {
         // "giltui_cc type <text>": real key messages to the game window (down, character, up), as typing does.
         std::string text;
         for (int i = 2; i < argc; ++i) text += std::string(i > 2 ? " " : "") + (argv[i] ? argv[i] : "");
-        HWND w = nullptr;
-        EnumThreadWindows(GetCurrentThreadId(), [](HWND h, LPARAM p) -> BOOL {
-            if (!IsWindowVisible(h)) return TRUE;
-            *reinterpret_cast<HWND*>(p) = h;
-            return FALSE;
-        }, reinterpret_cast<LPARAM>(&w));
+        const HWND w = game_window();
         if (g.host->log) g.host->log(("GiltUI: giltui_cc type '" + text + "' to window " + std::to_string(reinterpret_cast<uintptr_t>(w))).c_str());
         for (char ch : text) {
             const SHORT vk = VkKeyScanA(ch);
@@ -4895,6 +5505,80 @@ void BLSE_CALL cmd_pause_blur(int, const char* const*, const char*, void*) {
     }
 }
 
+void BLSE_CALL cmd_pad(int argc, const char* const* argv, const char*, void*) {
+    if (!giltui::kControllerSupport || !g.bridge.is_screen_active()) return;
+    auto print = [&](const char* msg) {
+        if (g.host && g.host->console_print) g.host->console_print(g.host->context, msg);
+    };
+    if (argc < 2 || !argv || !argv[1] || _stricmp(argv[1], "status") == 0) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "GiltUI pad: mode=%s connected=%d synth=%d xinput=%s input_mode=%s steam_guard=%d\n",
+                      giltui::controller_mode_name(g.pad.config().mode),
+                      g.pad.is_connected() ? 1 : 0,
+                      g.synth_pad_active ? 1 : 0,
+                      g.pad.xinput_loaded() ? g.pad.xinput_dll_name() : "none",
+                      giltui::current_input_mode() == giltui::InputMode::Gamepad ? "gamepad" : "kbm",
+                      g.pad.steam_input_suspected() ? 1 : 0);
+        print(buf);
+        return;
+    }
+    const std::string sub = argv[1];
+    if (_stricmp(sub.c_str(), "connect") == 0) {
+        g.synth_pad.reset();
+        g.synth_pad.state().connected = true;
+        g.synth_pad_active = true;
+        g.pad.set_source(&g.synth_pad);
+        print("GiltUI pad: synthetic controller connected\n");
+        return;
+    }
+    if (_stricmp(sub.c_str(), "disconnect") == 0) {
+        g.synth_pad.reset();
+        g.synth_pad_active = false;
+        g.pad.set_source(nullptr);
+        g.pad.release_all_gameplay(g.host);
+        print("GiltUI pad: restored XInput source\n");
+        return;
+    }
+    if (!g.synth_pad_active) {
+        g.synth_pad.reset();
+        g.synth_pad.state().connected = true;
+        g.synth_pad_active = true;
+        g.pad.set_source(&g.synth_pad);
+    }
+    if (_stricmp(sub.c_str(), "tap") == 0 && argc >= 3 && argv[2]) {
+        const char* b = argv[2];
+        const int frames = (argc >= 4 && argv[3]) ? std::clamp(std::atoi(argv[3]), 1, 30) : 2;
+        if (_stricmp(b, "a") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kA, frames);
+        else if (_stricmp(b, "b") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kB, frames);
+        else if (_stricmp(b, "x") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kX, frames);
+        else if (_stricmp(b, "y") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kY, frames);
+        else if (_stricmp(b, "lb") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kLeftShoulder, frames);
+        else if (_stricmp(b, "rb") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kRightShoulder, frames);
+        else if (_stricmp(b, "lt") == 0) g.synth_pad.pulse_trigger(false, 1.0f, frames);
+        else if (_stricmp(b, "rt") == 0) g.synth_pad.pulse_trigger(true, 1.0f, frames);
+        else if (_stricmp(b, "up") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kDpadUp, frames);
+        else if (_stricmp(b, "down") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kDpadDown, frames);
+        else if (_stricmp(b, "left") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kDpadLeft, frames);
+        else if (_stricmp(b, "right") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kDpadRight, frames);
+        else if (_stricmp(b, "start") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kStart, frames);
+        else if (_stricmp(b, "back") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kBack, frames);
+        else if (_stricmp(b, "ls") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kLeftThumb, frames);
+        else if (_stricmp(b, "rs") == 0) g.synth_pad.pulse_button(giltui::pad_btn::kRightThumb, frames);
+        else { print("GiltUI pad: unknown button\n"); return; }
+        return;
+    }
+    if (_stricmp(sub.c_str(), "stick") == 0 && argc >= 5 && argv[2] && argv[3] && argv[4]) {
+        const bool right = (_stricmp(argv[2], "r") == 0 || _stricmp(argv[2], "right") == 0);
+        const float sx = static_cast<float>(std::atof(argv[3]));
+        const float sy = static_cast<float>(std::atof(argv[4]));
+        const int frames = (argc >= 6 && argv[5]) ? std::clamp(std::atoi(argv[5]), 1, 60) : 6;
+        g.synth_pad.set_stick(right, sx, sy, frames);
+        return;
+    }
+    print("Usage: giltui_pad [status|connect|disconnect|tap <btn> [frames]|stick <l|r> <x> <y> [frames]]\n");
+}
+
 void BLSE_CALL cmd_status(int, const char* const*, const char*, void*) {
     if (!g.host || !g.host->console_print) return;
     const char* role_name = "single";
@@ -4942,6 +5626,10 @@ extern "C" BLSE_EXPORT int BLSE_CALL BLSE_PluginLoad(const BLSE_HostAPI* host) {
     });
     g.canvas.attach(host);
     g.mcm.set_apply_callback(apply_mcm_event);
+    g.mcm.set_bar_preview([](giltui::UiCanvas& canvas, float x, float cy, float step, float alpha, int z) {
+        const float time = static_cast<float>(GetTickCount64() % 600000ull) * 0.001f;
+        giltui::HudScreen::draw_bar_preview(canvas, x, cy, step, alpha, time, z);
+    });
     g.console.set_callbacks(
         [](const std::string& cmd) {
             if (g.host && g.host->publish && !cmd.empty()) {
@@ -4969,6 +5657,7 @@ extern "C" BLSE_EXPORT int BLSE_CALL BLSE_PluginLoad(const BLSE_HostAPI* host) {
             g.host->barter_action(g.host->context, act, ent);
         }
     });
+    g.hud.set_catalog(&g.menu.catalog());
     g.hud.set_layout(&g.layout_cfg);
     g.menu.set_layout(&g.layout_cfg);
     g.barter.set_layout(&g.layout_cfg);
@@ -5091,6 +5780,7 @@ extern "C" BLSE_EXPORT int BLSE_CALL BLSE_PluginLoad(const BLSE_HostAPI* host) {
         host->add_command(host->context, "giltui_layout_save", "Save current GiltUI layout to a preset [name]", cmd_layout_save, nullptr);
         host->add_command(host->context, "giltui_layout_reset", "Reset all GiltUI layouts to default", cmd_layout_reset, nullptr);
         host->add_command(host->context, "giltui_cc", "Click an element of GiltUI's character creation by id (tests)", cmd_cc, nullptr);
+        if (giltui::kControllerSupport) host->add_command(host->context, "giltui_pad", "Synthetic controller test input & status", cmd_pad, nullptr);
         host->add_command(host->context, "giltui_status", "Show GiltUI runtime and split-mode status", cmd_status, nullptr);
         host->add_command(host->context, "giltui_dialog_demo", "Show a sample conversation in GiltUI's dialogue box", cmd_dialog_demo, nullptr);
     }

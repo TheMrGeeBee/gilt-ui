@@ -81,6 +81,9 @@ public:
     void set_selling(bool sell);
     void set_loot_search_expanded(bool expanded);
     void set_category(ItemCategory cat);
+    void step_category(int dir);
+    void toggle_side();
+    void rotate_scene(float delta_yaw, float delta_pitch);
     void set_search_query(const std::string& q);
     void execute_trade_selected();
     void begin_take_all();

@@ -13,7 +13,7 @@
 namespace giltui {
 
 constexpr uint32_t kMenuProtoMagic   = 0x424D5531u; // "BMU1"
-constexpr uint32_t kMenuProtoVersion = 3u;
+constexpr uint32_t kMenuProtoVersion = 4u;
 
 constexpr const char* kTopicMenuReq  = "giltui.menu.req";
 constexpr const char* kTopicMenuSnap = "giltui.menu.snap";
@@ -44,7 +44,9 @@ enum class MenuOp : int32_t {
     Use         = 2,
     Drop        = 3,
     SetFreeze   = 4,
-    UpgradeStat = 5
+    UpgradeStat = 5,
+    UseChalice  = 6,
+    StudyBook   = 7
 };
 
 enum ItemEntryFlags : uint32_t {
@@ -94,7 +96,7 @@ struct MenuSnapshot {
     int32_t ack_ok = 1;
     char error[64] = {};
 
-    char char_name[48] = {};
+    char char_name[96] = {}; // UTF-8: letters of other alphabets take two or three bytes
     int32_t clan_id = 0;
     char clan_name[32] = {};
     char map_name[64] = {};
@@ -147,6 +149,8 @@ struct ItemCatalogMeta {
     bool is_quest = false;
     bool is_readable = false;
     bool is_consumable = false;
+    bool is_chalice = false;      // Odious Chalice / occult_power == "regen" (triggered via occult_regen_trigger)
+    bool is_skill_book = false;   // VTMB research skill book (upgrade_ability + grade + knowledge_min)
 
     int dmg_num = 0;
     std::string dmg_type;   // "Lethal", "Bashing", "Aggravated"
@@ -156,9 +160,25 @@ struct ItemCatalogMeta {
     int armor_rating = 0;
     int dex_penalty = 0;
     std::string upgrade_ability; // VTMB skill book ability ("firearms", "computer", "dodge", ...)
+    std::string upgrade_grade;   // VTMB skill book grade ("low", "mid", "high")
     int knowledge_min = 0;       // VTMB skill book Research requirement
-    std::string occult_power;    // VTMB occult artifact power ("Dexterity", "BloodBuff", ...)
+    std::string occult_power;    // VTMB occult artifact power ("Dexterity", "BloodBuff", "regen", ...)
 };
+
+// One character history from vdata/system/histories000.txt (index matches m_iVHistoryID).
+struct HistoryDef {
+    int index = -1;
+    std::string internal_name;
+    std::string name;
+    std::string description;
+    std::string advantage; // ShortDescription
+    std::string penalty;   // ShortPenaltyDescription
+};
+
+// Pure helper: whether a skill book of `grade` ("low"/"mid"/"high") and `knowledge_min` can be studied
+// given the player's current `research_feat` and `ability_rank`. Returns empty string if OK, else reason.
+std::string check_skill_book_requirements(const std::string& ability_display, const std::string& grade,
+                                          int knowledge_min, int research_feat, int ability_rank);
 
 struct QuestStageDef {
     int id = 0;
@@ -255,6 +275,14 @@ public:
     const QuestDef* find_quest(const std::string& title) const;
     std::string localized_map_name(const std::string& map_name) const;
     std::string stat_help_text(const std::string& internal_name) const;
+    // Display name and per-level power name (1..5) from vdata/system/stats.txt (HelpTextH1..H5).
+    std::string discipline_display_name(const std::string& internal_name) const;
+    std::string discipline_power_name(const std::string& internal_name, int level) const;
+    bool discipline_has_powers(const std::string& internal_name) const; // Animalism, Dementation, Dominate, Thaumaturgy
+    // Character histories from vdata/system/histories000.txt.
+    const std::vector<HistoryDef>& histories() const { return histories_; }
+    const HistoryDef* find_history_by_id(int id) const;
+    const HistoryDef* find_history_by_name(const std::string& name) const;
     // What the game says about a clan (vdata/system/clandoc000.txt); empty if it says nothing.
     std::string clan_text(const std::string& clan_name) const;
     // The disciplines a clan starts with (the same file), as indexes into kDisciplineDefs; empty if it says nothing.
@@ -274,6 +302,7 @@ public:
     void parse_quest_objectives(const char* text);
     void parse_map_names(const char* text);
     void parse_stat_help(const char* text);
+    void parse_histories(const char* text);
     void parse_clan_docs(const char* text);
     void parse_feats(const char* text);
     void parse_item_vdata(const char* text, ItemCatalogMeta& meta) const;
@@ -295,6 +324,10 @@ private:
     std::unordered_map<std::string, size_t> quest_index_;
     std::unordered_map<std::string, std::string> map_names_;
     std::unordered_map<std::string, std::string> stat_help_;
+    std::unordered_map<std::string, std::string> stat_display_names_;
+    std::unordered_map<std::string, std::array<std::string, 6>> disc_powers_; // index 1..5
+    std::vector<HistoryDef> histories_;
+    std::unordered_map<std::string, size_t> history_by_name_;
     std::unordered_map<std::string, std::string> clan_text_;
     std::unordered_map<std::string, std::vector<int>> clan_disciplines_;
     std::array<FeatRule, kNumFeats> feat_rules_ = default_feat_rules();

@@ -55,6 +55,9 @@ std::string search_key(const std::string& s); // small letters for searching: Tu
 std::string tracked(const std::string& s);
 // Bytes of a game file or of the game's memory as UTF-8 (translated games use the old Windows code pages).
 std::string from_game(const std::string& bytes);
+// Text the player typed (the character's name) as UTF-8: the game keeps it in the system's code page, whatever
+// language the game's files are in.
+std::string typed(const std::string& bytes);
 // Not longer than `bytes`, without cutting a character in half.
 std::string cut(const std::string& s, size_t bytes);
 

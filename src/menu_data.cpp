@@ -421,6 +421,7 @@ void MenuCatalog::ensure_loaded() {
     if (read_game_file("vdata/system/quests_chinatown.txt", text)) parse_quest_file(text.c_str(), "Chinatown");
     if (read_game_file("vdata/system/mapnames_localized.txt", text)) parse_map_names(text.c_str());
     if (read_game_file("vdata/system/stats.txt", text)) parse_stat_help(text.c_str());
+    if (read_game_file("vdata/system/histories000.txt", text)) parse_histories(text.c_str());
     if (read_game_file("vdata/system/clandoc000.txt", text)) parse_clan_docs(text.c_str());
     if (read_game_file("vdata/system/feats.txt", text)) parse_feats(text.c_str());
     if (read_game_file("vdata/giltui/quest_objectives.txt", text)) parse_quest_objectives(text.c_str());
@@ -670,23 +671,205 @@ void MenuCatalog::parse_map_names(const char* text) {
 void MenuCatalog::parse_stat_help(const char* text) {
     if (!text) return;
     std::string cur_internal;
+    std::string pending_name;
     const char* p = text;
     while (*p) {
         const char* eol = p;
         while (*eol && *eol != '\n') ++eol;
         std::string line(p, eol);
         p = *eol ? eol + 1 : eol;
+        const std::string trimmed = trim_copy(line);
+        if (trimmed == "{" || trimmed == "}") {
+            cur_internal.clear();
+            pending_name.clear();
+            continue;
+        }
         std::string k, v;
         if (parse_kv_line(line, k, v) < 2) continue;
         std::string kl = to_lower(k);
         if (kl == "internalname") {
             cur_internal = to_lower(v);
+            if (!cur_internal.empty() && !pending_name.empty() &&
+                stat_display_names_.find(cur_internal) == stat_display_names_.end()) {
+                stat_display_names_[cur_internal] = pending_name;
+            }
+        } else if (kl == "name" && !v.empty()) {
+            const std::string t = trim_copy(v);
+            if (!t.empty()) {
+                pending_name = t;
+                if (!cur_internal.empty() && stat_display_names_.find(cur_internal) == stat_display_names_.end()) {
+                    stat_display_names_[cur_internal] = t;
+                }
+            }
         } else if (kl == "helptext" && !cur_internal.empty() && !v.empty()) {
             if (stat_help_.find(cur_internal) == stat_help_.end()) {
                 stat_help_[cur_internal] = v;
             }
+        } else if (kl.size() == 10 && kl.rfind("helptexth", 0) == 0 &&
+                   kl[9] >= '1' && kl[9] <= '5' && !cur_internal.empty()) {
+            const int lvl = kl[9] - '0';
+            // Format in stats.txt: "Level 3: Vision of Death" (distinct power) vs "Level 3:" (passive/scaling).
+            const size_t colon = v.find(':');
+            if (colon != std::string::npos) {
+                std::string pwr = trim_copy(v.substr(colon + 1));
+                if (!pwr.empty() && disc_powers_[cur_internal][static_cast<size_t>(lvl)].empty()) {
+                    disc_powers_[cur_internal][static_cast<size_t>(lvl)] = std::move(pwr);
+                }
+            }
         }
     }
+}
+
+void MenuCatalog::parse_histories(const char* text) {
+    if (!text) return;
+    histories_.clear();
+    history_by_name_.clear();
+    std::vector<KvTok> toks = tokenize_kv(text);
+    int depth = 0;
+    bool in_hist = false;
+    int hist_depth = -1;
+    HistoryDef cur;
+    std::string pending;
+
+    auto clean_multiline = [](const std::string& raw) -> std::string {
+        std::string out;
+        out.reserve(raw.size());
+        bool line_start = true;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            char c = raw[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+                out.push_back('\n');
+                line_start = true;
+                continue;
+            }
+            if (line_start && (c == '\t' || c == ' ')) continue;
+            line_start = false;
+            out.push_back(c);
+        }
+        return trim_copy(out);
+    };
+
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const KvTok& t = toks[i];
+        if (!t.quoted && t.s == "{") {
+            ++depth;
+            if (to_lower(pending) == "historydata") {
+                in_hist = true;
+                hist_depth = depth;
+                cur = HistoryDef{};
+                cur.index = static_cast<int>(histories_.size());
+            }
+            pending.clear();
+            continue;
+        }
+        if (!t.quoted && t.s == "}") {
+            if (in_hist && depth == hist_depth) {
+                if (!cur.name.empty() || !cur.internal_name.empty()) {
+                    const size_t idx = histories_.size();
+                    cur.index = static_cast<int>(idx);
+                    histories_.push_back(cur);
+                    if (!cur.name.empty()) history_by_name_.emplace(to_lower(cur.name), idx);
+                }
+                in_hist = false;
+                hist_depth = -1;
+            }
+            if (depth > 0) --depth;
+            pending.clear();
+            continue;
+        }
+        if (!t.quoted) {
+            pending = t.s;
+            continue;
+        }
+        if (t.quoted && i + 1 < toks.size() && toks[i + 1].quoted) {
+            if (in_hist) { // in its blocks "Text" and "General"
+                const std::string kl = to_lower(t.s);
+                const std::string& v = toks[i + 1].s;
+                if (kl == "name") cur.name = trim_copy(v);
+                else if (kl == "internalname") cur.internal_name = trim_copy(v);
+                else if (kl == "description") cur.description = clean_multiline(v);
+                else if (kl == "shortdescription") cur.advantage = clean_multiline(v);
+                else if (kl == "shortpenaltydescription") cur.penalty = clean_multiline(v);
+            }
+            ++i;
+        }
+    }
+    // The names shown go first: another history's internal name may be the same.
+    for (size_t i = 0; i < histories_.size(); ++i)
+        if (!histories_[i].internal_name.empty()) history_by_name_.emplace(to_lower(histories_[i].internal_name), i);
+}
+
+const HistoryDef* MenuCatalog::find_history_by_id(int id) const {
+    if (id < 0 || static_cast<size_t>(id) >= histories_.size()) return nullptr;
+    return &histories_[static_cast<size_t>(id)];
+}
+
+const HistoryDef* MenuCatalog::find_history_by_name(const std::string& name) const {
+    const std::string key = to_lower(trim_copy(name));
+    if (key.empty() || key == "none") return nullptr;
+    auto it = history_by_name_.find(key);
+    if (it != history_by_name_.end()) return &histories_[it->second];
+    return nullptr;
+}
+
+std::string MenuCatalog::discipline_display_name(const std::string& internal_name) const {
+    std::string k = to_lower(trim_copy(internal_name));
+    if (k.empty()) return {};
+    auto it = stat_display_names_.find(k);
+    if (it != stat_display_names_.end()) return it->second;
+    if (k == "blood_buff") {
+        auto it2 = stat_display_names_.find("corpus_vampirus");
+        if (it2 != stat_display_names_.end()) return it2->second;
+        return "Blood Buff";
+    }
+    if (k == "corpus_vampirus") return "Blood Buff";
+    if (k == "blood_healing") return "Blood Heal";
+    char buf[64] = {};
+    format_readable_name(k.c_str(), buf, sizeof(buf));
+    return buf;
+}
+
+std::string MenuCatalog::discipline_power_name(const std::string& internal_name, int level) const {
+    if (level < 1 || level > 5) return {};
+    std::string k = to_lower(trim_copy(internal_name));
+    if (k.empty()) return {};
+    auto it = disc_powers_.find(k);
+    if (it != disc_powers_.end() && !it->second[static_cast<size_t>(level)].empty()) {
+        return it->second[static_cast<size_t>(level)];
+    }
+    if (k == "blood_buff") {
+        auto it2 = disc_powers_.find("corpus_vampirus");
+        if (it2 != disc_powers_.end()) return it2->second[static_cast<size_t>(level)];
+    }
+    return {};
+}
+
+bool MenuCatalog::discipline_has_powers(const std::string& internal_name) const {
+    for (int level = 1; level <= 5; ++level) if (!discipline_power_name(internal_name, level).empty()) return true;
+    return false;
+}
+
+std::string check_skill_book_requirements(const std::string& ability_display, const std::string& grade,
+                                          int knowledge_min, int research_feat, int ability_rank) {
+    if (knowledge_min > 0 && research_feat < knowledge_min) {
+        return lang::fill("Requires Research %d.", {std::to_string(knowledge_min)});
+    }
+    const std::string g = to_lower(trim_copy(grade));
+    const std::string ab = ability_display.empty() ? std::string("this ability") : lang::tr(ability_display);
+    if (g == "low" || g == "lg") {
+        if (ability_rank >= 2) return lang::fill("%s is already too high for this book.", {ab});
+    } else if (g == "mid" || g == "medium" || g == "mg") {
+        if (ability_rank < 2) return lang::fill("Requires %s 2 or 3.", {ab});
+        if (ability_rank > 3) return lang::fill("%s is already too high for this book.", {ab});
+    } else if (g == "high" || g == "hg") {
+        if (ability_rank < 4) return lang::fill("Requires %s 4.", {ab});
+        if (ability_rank >= 5) return lang::fill("%s is already at maximum.", {ab});
+    } else if (ability_rank >= 5) {
+        return lang::fill("%s is already at maximum.", {ab});
+    }
+    return {};
 }
 
 std::array<FeatRule, kNumFeats> default_feat_rules() {
@@ -816,21 +999,49 @@ std::string MenuCatalog::clan_text(const std::string& clan_name) const {
 
 void MenuCatalog::parse_item_vdata(const char* text, ItemCatalogMeta& meta) const {
     if (!text) return;
+    // Normalize multi-line vdata strings: strip VTMB's leading tab indentation on wrapped lines while keeping paragraphs.
+    auto normalize_vdata_desc = [](const std::string& raw) -> std::string {
+        std::string out;
+        out.reserve(raw.size());
+        bool line_start = true;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            char c = raw[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+                out.push_back('\n');
+                line_start = true;
+                continue;
+            }
+            if (line_start && (c == '\t' || c == ' ')) continue;
+            line_start = false;
+            out.push_back(c);
+        }
+        return trim_copy(out);
+    };
+
+    const std::vector<KvTok> toks = tokenize_kv(text);
     bool in_primary = false;
     bool saw_primary_dmg = false;
-    const char* p = text;
-    while (*p) {
-        const char* eol = p;
-        while (*eol && *eol != '\n') ++eol;
-        std::string line(p, eol);
-        p = *eol ? eol + 1 : eol;
+    int depth = 0;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const KvTok& t = toks[i];
+        if (!t.quoted && t.s == "{") { ++depth; continue; }
+        if (!t.quoted && t.s == "}") { if (depth > 0) --depth; continue; }
+        if (!t.quoted || i + 1 >= toks.size() || !toks[i + 1].quoted) continue;
 
-        std::string k, v;
-        if (parse_kv_line(line, k, v) < 2) continue;
-        std::string kl = to_lower(k);
+        const std::string kl = to_lower(t.s);
+        const std::string& v = toks[i + 1].s;
+        ++i;
 
         if (kl == "printname" && !v.empty() && v[0] != '#') meta.display_name = v;
-        else if (kl == "description" && !v.empty() && meta.description.empty()) meta.description = v;
+        else if (kl == "description" && !v.empty()) {
+            // Prefer the full vdata text when BLSE item_info truncated it at 2047 bytes (or was empty).
+            const std::string norm = normalize_vdata_desc(v);
+            if (meta.description.empty() || norm.size() > meta.description.size()) {
+                meta.description = norm;
+            }
+        }
         else if (kl == "item_type") meta.type_raw = to_lower(v);
         else if (kl == "infomodel" && !v.empty()) {
             meta.infomodel = v;
@@ -841,11 +1052,12 @@ void MenuCatalog::parse_item_vdata(const char* text, ItemCatalogMeta& meta) cons
         else if (kl == "is_droppable") meta.is_droppable = (std::atoi(v.c_str()) != 0);
         else if (kl == "permanent_inventory" && std::atoi(v.c_str()) != 0) meta.is_droppable = false;
         else if (kl == "bloodpoints_restored") meta.blood_restored = std::atoi(v.c_str());
-        else if (kl == "upgrade_ability" && !v.empty()) meta.upgrade_ability = to_lower(v);
+        else if (kl == "upgrade_ability" && !v.empty()) meta.upgrade_ability = to_lower(trim_copy(v));
+        else if (kl == "grade" && !v.empty()) meta.upgrade_grade = to_lower(trim_copy(v));
         else if (kl == "knowledge_min") meta.knowledge_min = std::atoi(v.c_str());
-        else if (kl == "occult_power" && !v.empty()) meta.occult_power = v;
+        else if (kl == "occult_power" && !v.empty()) meta.occult_power = trim_copy(v);
         else if (kl == "ammoprintname" && !v.empty()) meta.ammo_name = v;
-        else if (kl == "ammodescription" && !v.empty()) meta.ammo_description = v;
+        else if (kl == "ammodescription" && !v.empty()) meta.ammo_description = normalize_vdata_desc(v);
         else if (kl == "ammoinfomodel" && !v.empty()) {
             meta.ammo_infomodel = v;
             std::replace(meta.ammo_infomodel.begin(), meta.ammo_infomodel.end(), '\\', '/');
@@ -859,7 +1071,6 @@ void MenuCatalog::parse_item_vdata(const char* text, ItemCatalogMeta& meta) cons
         } else if (kl == "tag") {
             in_primary = (to_lower(v) == "primary");
         } else if (kl == "dmg" && (!saw_primary_dmg || in_primary)) {
-            // Example: "3 Lethal Ranged_Combat DMG_BULLET"
             int dnum = std::atoi(v.c_str());
             if (dnum > 0) {
                 meta.dmg_num = dnum;
@@ -875,6 +1086,7 @@ void MenuCatalog::parse_item_vdata(const char* text, ItemCatalogMeta& meta) cons
             meta.range_ft = std::atoi(v.c_str());
         }
     }
+    finalize_effect_summary(meta);
 }
 
 void MenuCatalog::finalize_effect_summary(ItemCatalogMeta& meta) const {
@@ -885,19 +1097,45 @@ void MenuCatalog::finalize_effect_summary(ItemCatalogMeta& meta) const {
                       meta.classname == "item_g_wallet" ||
                       meta.classname == "item_g_keyring" ||
                       meta.classname == "weapon_physcannon");
-    meta.is_consumable = (meta.category == ItemCategory::Blood);
+    const std::string low_cls = to_lower(meta.classname);
+    const std::string low_nm  = to_lower(meta.display_name);
+    const std::string low_oc  = to_lower(meta.occult_power);
+    meta.is_chalice = (low_oc == "regen" || low_cls == "item_p_occult_regen");
+    meta.is_skill_book = !meta.upgrade_ability.empty();
+    if (meta.is_skill_book && meta.upgrade_grade.empty()) {
+        if (low_cls.find("_lg_") != std::string::npos) meta.upgrade_grade = "low";
+        else if (low_cls.find("_mg_") != std::string::npos) meta.upgrade_grade = "mid";
+        else if (low_cls.find("_hg_") != std::string::npos) meta.upgrade_grade = "high";
+    } else if (meta.is_skill_book) {
+        const std::string g = to_lower(meta.upgrade_grade);
+        if (g == "lg" || g == "low") meta.upgrade_grade = "low";
+        else if (g == "mg" || g == "mid" || g == "medium") meta.upgrade_grade = "mid";
+        else if (g == "hg" || g == "high") meta.upgrade_grade = "high";
+    }
+    // Without a grade the game cannot teach anything with it either.
+    if (meta.upgrade_grade != "low" && meta.upgrade_grade != "mid" && meta.upgrade_grade != "high") meta.is_skill_book = false;
+    meta.is_consumable = (meta.category == ItemCategory::Blood) || meta.is_chalice || meta.is_skill_book;
     {
-        const std::string low_cls = to_lower(meta.classname);
-        const std::string low_nm  = to_lower(meta.display_name);
         auto has_doc_word = [](const std::string& s) {
             return s.find("written") != std::string::npos || s.find("journal") != std::string::npos ||
                    s.find("diary") != std::string::npos || s.find("note") != std::string::npos ||
                    s.find("letter") != std::string::npos || s.find("ledger") != std::string::npos ||
                    s.find("report") != std::string::npos || s.find("dossier") != std::string::npos ||
                    s.find("memo") != std::string::npos || s.find("book") != std::string::npos ||
-                   s.find("flyer") != std::string::npos || s.find("invitation") != std::string::npos;
+                   s.find("flyer") != std::string::npos || s.find("invitation") != std::string::npos ||
+                   s.find("clipboard") != std::string::npos || s.find("screenplay") != std::string::npos ||
+                   s.find("card") != std::string::npos || s.find("receipt") != std::string::npos ||
+                   s.find("magazine") != std::string::npos || s.find("apocrypha") != std::string::npos ||
+                   s.find("license") != std::string::npos || s.find("manifest") != std::string::npos ||
+                   s.find("manual") != std::string::npos || s.find("paper") != std::string::npos ||
+                   s.find("document") != std::string::npos || s.find("photo") != std::string::npos ||
+                   s.find("clue") != std::string::npos || s.find("scroll") != std::string::npos ||
+                   s.find("parchment") != std::string::npos || s.find("pamphlet") != std::string::npos ||
+                   s.find("newspaper") != std::string::npos || s.find("tome") != std::string::npos ||
+                   s.find("codex") != std::string::npos;
         };
-        meta.is_readable = (meta.category == ItemCategory::Papers) && (has_doc_word(low_cls) || has_doc_word(low_nm));
+        meta.is_readable = (meta.category == ItemCategory::Papers) &&
+                           (has_doc_word(low_cls) || has_doc_word(low_nm) || meta.description.size() >= 260);
     }
     meta.is_quest = (!meta.is_droppable && (meta.category == ItemCategory::Keys || meta.category == ItemCategory::Papers));
 
@@ -906,7 +1144,7 @@ void MenuCatalog::finalize_effect_summary(ItemCatalogMeta& meta) const {
         case ItemCategory::Melee:    meta.type_label = (meta.type_raw == "weapon_thrown") ? "Thrown" : "Melee"; break;
         case ItemCategory::Armor:    meta.type_label = "Armor"; break;
         case ItemCategory::Blood:    meta.type_label = "Blood"; break;
-        case ItemCategory::Occult:   meta.type_label = "Occult"; break;
+        case ItemCategory::Occult:   meta.type_label = meta.is_skill_book ? "Skill Book" : "Occult"; break;
         case ItemCategory::Keys:     meta.type_label = "Key"; break;
         default:                     meta.type_label = meta.is_readable ? "Document" : "Gear"; break;
     }
@@ -921,6 +1159,14 @@ void MenuCatalog::finalize_effect_summary(ItemCatalogMeta& meta) const {
             std::snprintf(eff, sizeof(eff), "Armor %d", meta.armor_rating);
     } else if (meta.blood_restored > 0) {
         std::snprintf(eff, sizeof(eff), "+%d Blood", meta.blood_restored);
+    } else if (meta.is_chalice) {
+        std::snprintf(eff, sizeof(eff), "Stored Vitae");
+    } else if (meta.is_skill_book) {
+        std::string ab = meta.upgrade_ability;
+        for (const auto& def : kAbilityDefs) {
+            if (_stricmp(def.internal_name, ab.c_str()) == 0) { ab = def.display_name; break; }
+        }
+        std::snprintf(eff, sizeof(eff), "+1 %s", ab.c_str());
     } else if (meta.category == ItemCategory::Occult) {
         std::snprintf(eff, sizeof(eff), "Passive");
     } else if (meta.category == ItemCategory::Keys) {
@@ -1104,7 +1350,7 @@ void MenuWorld::handle_game_loaded() {
 
 void MenuWorld::handle_chargen_finished(const char* char_name) {
     if (char_name && char_name[0]) {
-        pending_cname_ = char_name;
+        pending_cname_ = lang::typed(char_name);
     }
 }
 
@@ -1192,12 +1438,12 @@ void MenuWorld::restore_state() {
         *size = 0;
         return host_->save_get_versioned(host_->context, old_name, out, cap, size, ver) && *size > 0;
     };
-    char cbuf[64] = {};
+    char cbuf[128] = {};
     size_t csz = 0;
     uint32_t cver = 0;
     if (load("giltui.cname", "bloodui.cname", cbuf, sizeof(cbuf) - 1, &csz, &cver)) {
         cbuf[std::min(csz, sizeof(cbuf) - 1)] = '\0';
-        char_name_ = cbuf;
+        char_name_ = lang::typed(cbuf); // saves made with BLSE up to 0.8.4 hold it as the game does
     }
     char abuf[128] = {};
     size_t asz = 0;
@@ -1244,29 +1490,29 @@ void MenuWorld::gather_snapshot(MenuSnapshot& out) {
     copy_str(out.worn_armor, sizeof(out.worn_armor), last_worn_armor_.c_str());
     std::string resolved_name;
     if (host_ && BLSE_HOST_HAS(host_, player_name) && host_->player_name) {
-        char pnbuf[64] = {};
+        char pnbuf[128] = {};
         size_t pnsz = 0;
         if (host_->player_name(host_->context, pnbuf, sizeof(pnbuf) - 1, &pnsz) && pnbuf[0]) {
             const std::string low_n = to_lower(pnbuf);
             if (low_n != "unnamed" && low_n != "player") {
-                resolved_name = pnbuf;
+                resolved_name = lang::typed(pnbuf);
                 char_name_ = resolved_name;
             }
         }
     }
     if (resolved_name.empty()) resolved_name = char_name_;
     if (resolved_name.empty() && host_ && BLSE_HOST_HAS(host_, cvar_get) && host_->cvar_get) {
-        char nbuf[48] = {};
+        char nbuf[128] = {};
         size_t nsz = 0;
         if (host_->cvar_get(host_->context, "name", nbuf, sizeof(nbuf) - 1, &nsz) && nbuf[0]) {
             std::string low_n = to_lower(nbuf);
             if (low_n != "unnamed" && low_n != "player") {
-                resolved_name = nbuf;
+                resolved_name = lang::typed(nbuf);
             }
         }
     }
     copy_str(out.char_name, sizeof(out.char_name),
-             resolved_name.empty() ? "Fledgling" : resolved_name.c_str());
+             resolved_name.empty() ? "Fledgling" : lang::cut(resolved_name, sizeof(out.char_name) - 1).c_str());
     if (!host_) return;
 
     // 1. Inventory list via BLSE list_inventory + item_count
@@ -1340,7 +1586,7 @@ void MenuWorld::gather_snapshot(MenuSnapshot& out) {
                 copy_str(out.active_weapon, sizeof(out.active_weapon), f[10].c_str());
                 copy_str(out.clan_name, sizeof(out.clan_name), clan_name_from_id(out.clan_id));
                 copy_str(out.char_name, sizeof(out.char_name),
-                         resolved_name.empty() ? "Fledgling" : resolved_name.c_str());
+                         resolved_name.empty() ? "Fledgling" : lang::cut(resolved_name, sizeof(out.char_name) - 1).c_str());
 
                 auto parse_u8_csv = [](const std::string& csv, uint8_t* dst, int max_n) {
                     int idx = 0;
@@ -1475,6 +1721,84 @@ void MenuWorld::handle_request(const MenuRequestMsg& req, MenuSnapshot& snap) {
                 ok = false;
             }
             if (!ok) err = "Could not use item.";
+        } else if (op == MenuOp::UseChalice) {
+            // The Odious Chalice (item_p_occult_regen) drains stored vitae via `occult_regen_trigger`, not `use`.
+            if (BLSE_HOST_HAS(host_, console_command) && host_->console_command) {
+                ok = host_->console_command(host_->context, "occult_regen_trigger") != 0;
+                if (ok) schedule_deferred = true;
+            } else {
+                ok = false;
+            }
+            if (!ok) err = "Could not drink from the Chalice.";
+        } else if (op == MenuOp::StudyBook) {
+            // Skill books raise an ability by 1 (without spending XP) and consume the book after verifying
+            // Research and grade requirements from the book's vdata file (mods can change either).
+            ok = false;
+            ItemCatalogMeta book_meta;
+            book_meta.classname = to_lower(req.classname);
+            if (BLSE_HOST_HAS(host_, read_file) && host_->read_file) {
+                std::string vpath = "vdata/items/" + book_meta.classname + ".txt";
+                std::vector<char> fbuf(16384);
+                size_t fsz = 0;
+                if (host_->read_file(host_->context, vpath.c_str(), fbuf.data(), fbuf.size() - 1, &fsz) && fsz > 0) {
+                    fbuf[std::min(fsz, fbuf.size() - 1)] = '\0';
+                    MenuCatalog tmp_cat;
+                    tmp_cat.parse_item_vdata(fbuf.data(), book_meta);
+                }
+            }
+            if (book_meta.upgrade_grade.empty()) {
+                if (book_meta.classname.find("_lg_") != std::string::npos) book_meta.upgrade_grade = "low";
+                else if (book_meta.classname.find("_mg_") != std::string::npos) book_meta.upgrade_grade = "mid";
+                else if (book_meta.classname.find("_hg_") != std::string::npos) book_meta.upgrade_grade = "high";
+            }
+            std::string safe_ab;
+            for (char c : book_meta.upgrade_ability) {
+                if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') safe_ab.push_back(c);
+            }
+            const bool has_item = !BLSE_HOST_HAS(host_, item_count) || !host_->item_count ||
+                                  host_->item_count(host_->context, 1, req.classname) > 0;
+            if (!has_item) {
+                err = "You do not have this book.";
+            } else if (!safe_ab.empty() && BLSE_HOST_HAS(host_, python_eval) && host_->python_eval && host_->python_exec) {
+                // Verify live Research feat and base ability rank on the world player, then BumpStat + remove book.
+                // The game's Python is 2.1: no "a if b else c".
+                const std::string expr = "(lambda p: p and '%d,%d' % (int(p.CalcFeat('research')), int(getattr(p, 'base_" + safe_ab + "', getattr(p, '" + safe_ab + "', 0)))) or '')(FindPlayer())";
+                char rbuf[64] = {};
+                size_t rsz = 0;
+                int research_val = 0, ab_rank = 0;
+                if (host_->python_eval(host_->context, expr.c_str(), rbuf, sizeof(rbuf) - 1, &rsz) && rsz > 0) {
+                    rbuf[std::min(rsz, sizeof(rbuf) - 1)] = '\0';
+                    const char* comma = std::strchr(rbuf, ',');
+                    if (comma) {
+                        research_val = std::atoi(rbuf);
+                        ab_rank = std::atoi(comma + 1);
+                        std::string ab_disp = safe_ab;
+                        for (const auto& def : kAbilityDefs) {
+                            if (_stricmp(def.internal_name, safe_ab.c_str()) == 0) { ab_disp = def.display_name; break; }
+                        }
+                        const std::string req_err = check_skill_book_requirements(
+                            ab_disp, book_meta.upgrade_grade, book_meta.knowledge_min, research_val, ab_rank);
+                        if (!req_err.empty()) {
+                            static std::string last_err;
+                            last_err = req_err;
+                            err = last_err.c_str();
+                        } else {
+                            const std::string py = "FindPlayer().BumpStat('" + safe_ab + "', 1)\n";
+                            if (host_->python_exec(host_->context, py.c_str()) != 0) {
+                                if (BLSE_HOST_HAS(host_, remove_item) && host_->remove_item) {
+                                    host_->remove_item(host_->context, 1, req.classname, 1);
+                                } else {
+                                    std::string rm_py = "FindPlayer().RemoveItem('" + book_meta.classname + "')\n";
+                                    host_->python_exec(host_->context, rm_py.c_str());
+                                }
+                                ok = true;
+                                schedule_deferred = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!ok && !err[0]) err = "Could not study book.";
         } else if (op == MenuOp::Drop) {
             if (BLSE_HOST_HAS(host_, drop_item) && host_->drop_item) {
                 ok = host_->drop_item(host_->context, 1, req.classname) != 0;

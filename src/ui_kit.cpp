@@ -8,6 +8,74 @@
 
 namespace giltui {
 
+namespace {
+InputMode g_input_mode = InputMode::KeyboardMouse;
+} // namespace
+
+void set_input_mode(InputMode mode) { g_input_mode = mode; }
+InputMode current_input_mode() { return g_input_mode; }
+
+const char* display_key_hint(const char* key) {
+    if (!key || !key[0] || g_input_mode != InputMode::Gamepad) return key ? key : "";
+    // "Q / E" and "Q/E" are the same hint. What is not listed (a controller's own button) stays as it is.
+    char k[24] = {};
+    size_t n = 0;
+    for (const char* p = key; *p && n + 1 < sizeof(k); ++p)
+        if (*p != ' ') k[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    static const struct { const char* key; const char* pad; } kHints[] = {
+        {"e", "A"}, {"enter", "A"}, {"space", "A"}, {"m1", "A"}, {"lmb", "A"}, {"e/click", "A"},
+        {"esc", "B"}, {"backspace", "B"}, {"r", "X"}, {"del", "X"}, {"f", "Y"}, {"q", "Y"}, {"tab", "View"},
+        {"q/e", "LB/RB"}, {"z/x", "LT/RT"}, {"wasd", "D-Pad"},
+        {"w/s", "D-Pad \xE2\x86\x95"}, {"a/d", "D-Pad \xE2\x86\x94"}, {"w/s/wheel", "RS"},
+    };
+    if (k[0] == '1' && k[1] == '-') return "A"; // "1-4": the answers
+    for (const auto& h : kHints) if (std::strcmp(k, h.key) == 0) return h.pad;
+    return key;
+}
+
+std::vector<std::string> wrap_lines(const std::string& text, const std::function<bool(const std::string&)>& fits) {
+    std::vector<std::string> lines;
+    std::vector<size_t> ends; // where the paragraph may be broken
+    auto trimmed = [](std::string s) {
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\r')) s.pop_back();
+        return s;
+    };
+    for (size_t pos = 0; pos <= text.size();) {
+        const size_t nl = std::min(text.find('\n', pos), text.size());
+        const std::string para = trimmed(text.substr(pos, nl - pos));
+        pos = nl + 1;
+        ends.clear();
+        for (size_t i = 0; i < para.size();) {
+            const unsigned char ch = static_cast<unsigned char>(para[i]);
+            const size_t n = ch < 0x80 ? 1 : ch >= 0xF0 ? 4 : ch >= 0xE0 ? 3 : ch >= 0xC0 ? 2 : 1;
+            i = std::min(para.size(), i + n);
+            if (ch == ' ' || (ch >= 0xE3 && ch < 0xEE)) ends.push_back(i);
+        }
+        if (ends.empty() || ends.back() != para.size()) ends.push_back(para.size());
+        size_t from = 0, k = 0;
+        do {
+            size_t lo = k, hi = ends.size(); // the last break that still fits lies in [lo, hi)
+            while (hi - lo > 1) {
+                const size_t mid = std::min(hi - 1, hi - lo > 32 ? lo + 16 : lo + (hi - lo) / 2);
+                if (fits(trimmed(para.substr(from, ends[mid] - from)))) lo = mid;
+                else hi = mid;
+            }
+            size_t end = ends[lo];
+            if (lo == k && end - from > 24 && !fits(trimmed(para.substr(from, end - from)))) { // one word longer than the line
+                while (end - from > 8 && !fits(para.substr(from, end - from)))
+                    do --end; while (end > from + 1 && (static_cast<unsigned char>(para[end]) & 0xC0) == 0x80);
+                lines.push_back(para.substr(from, end - from));
+                from = end;
+                continue;
+            }
+            lines.push_back(trimmed(para.substr(from, end - from)));
+            from = end;
+            k = lo + 1;
+        } while (k < ends.size());
+    }
+    return lines;
+}
+
 const char* clan_seal_path(const char* clan_name, bool broken) {
     const std::string english = lang::english_clan(clan_name ? clan_name : "");
     clan_name = english.c_str();
@@ -147,9 +215,10 @@ void draw_panel_frame(UiCanvas& canvas, const MenuFrame& mf, const char* prefix,
 float draw_key_prompt(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, const char* hit_id,
                       const char* key, const char* label, float x, float cy, float alpha,
                       bool enabled, bool hovered, const char* text_face, int z) {
+    const char* shown_key = display_key_hint(key);
     const int key_px = mf.font(14.0f);
     const int lbl_px = mf.font(18.0f);
-    const float kw = std::max(26.0f, text_w_ref(canvas, mf, key, key_px, text_face, 700) + 14.0f);
+    const float kw = std::max(26.0f, text_w_ref(canvas, mf, shown_key, key_px, text_face, 700) + 14.0f);
     const float kh = 24.0f;
     const float lw = text_w_ref(canvas, mf, label, lbl_px, text_face, 400);
     const float a = alpha * (enabled ? 1.0f : 0.36f);
@@ -164,7 +233,7 @@ float draw_key_prompt(UiCanvas& canvas, const MenuFrame& mf, const char* prefix,
     canvas.box(id, mf.x(x), cy - mf.dh(kh * 0.5f), mf.dw(kw), mf.dh(kh),
                mul_alpha(0x0A0708D0u, a), mul_alpha(hot ? 0xE2C078E0u : 0xC9A35C78u, a), z + 1, mf.dh(3.0f));
     std::snprintf(id, sizeof(id), "%s.kt", prefix);
-    canvas.text(id, key, mf.x(x + kw * 0.5f), cy, mul_alpha(theme::kBone, a), key_px, text_face, 700, 0, 1, 1, z + 2);
+    canvas.text(id, shown_key, mf.x(x + kw * 0.5f), cy, mul_alpha(theme::kBone, a), key_px, text_face, 700, 0, 1, 1, z + 2);
     std::snprintf(id, sizeof(id), "%s.l", prefix);
     canvas.text(id, label, mf.x(x + kw + 9.0f), cy, mul_alpha(hot ? theme::kGiltCaption : theme::kBone, a),
                 lbl_px, text_face, 400, 0, 0, 1, z + 2);
@@ -287,6 +356,9 @@ void draw_flat_rail(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, f
 void draw_keycap(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, const char* label,
                  float cx, float cy, float size_u, float alpha, int z,
                  const char* font_display, bool clickable) {
+    // Q and E as key caps are always the two steps beside a row of pages.
+    const bool pad = g_input_mode == InputMode::Gamepad;
+    const char* shown = pad && std::strcmp(label, "Q") == 0 ? "LB" : (pad && std::strcmp(label, "E") == 0 ? "RB" : label);
     const float kw = mf.dw(size_u);
     const float kh = mf.dh(size_u);
     char id[48];
@@ -295,8 +367,9 @@ void draw_keycap(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, cons
                 mul_alpha(0xFFFFFFFFu, alpha), z);
     if (clickable) canvas.clickable(id, true);
     std::snprintf(id, sizeof(id), "%s.kt", prefix);
-    canvas.text(id, label, cx, cy, mul_alpha(theme::kBone, alpha),
-                mf.font(size_u * 0.48f), font_display, 700, 0, 1, 1, z + 1);
+    const float scale = (std::strlen(shown) > 1) ? 0.40f : 0.48f;
+    canvas.text(id, shown, cx, cy, mul_alpha(theme::kBone, alpha),
+                mf.font(size_u * scale), font_display, 700, 0, 1, 1, z + 1);
 }
 
 } // namespace giltui

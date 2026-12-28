@@ -516,8 +516,19 @@ void MenuSuite::open_inspect_modal_for_selected(bool play_sfx) {
     modal_ = ModalKind::Inspect;
     modal_item_cls_ = r.meta->classname;
     modal_item_name_ = r.meta->display_name;
+    modal_scroll_px_ = 0.0f;
+    modal_max_scroll_px_ = 0.0f;
+    if (r.meta->is_readable || r.meta->is_skill_book) clear_3d_scene();
     if (r.meta->is_readable) record_read_letter(r.meta->classname.c_str());
     if (play_sfx) play_sound(r.meta->is_readable ? UiSound::Page : UiSound::Open);
+}
+
+void MenuSuite::scroll_modal(float delta_ref_px) {
+    modal_scroll_px_ = clampf(modal_scroll_px_ + delta_ref_px, 0.0f, std::max(0.0f, modal_max_scroll_px_));
+}
+
+void MenuSuite::scroll_letter(float delta_ref_px) {
+    letter_scroll_px_ = clampf(letter_scroll_px_ + delta_ref_px, 0.0f, std::max(0.0f, letter_max_scroll_px_));
 }
 
 void MenuSuite::open_inspect_modal_for_preview() {
@@ -830,6 +841,34 @@ void MenuSuite::run_primary_inventory_action() {
     const DisplayItemRow& row = filtered_items_[static_cast<size_t>(inv_selected_)];
     if (!row.meta) return;
 
+    if (row.meta->is_chalice) {
+        send_op(MenuOp::UseChalice, row.meta->classname.c_str());
+        play_sound(UiSound::Blood);
+        return;
+    }
+    if (row.meta->is_skill_book) {
+        int ab_rank = 0;
+        std::string ab_disp = row.meta->upgrade_ability;
+        for (int i = 0; i < kNumAbilities; ++i) {
+            if (_stricmp(kAbilityDefs[i].internal_name, row.meta->upgrade_ability.c_str()) == 0) {
+                ab_rank = snap_.abilities[i];
+                ab_disp = kAbilityDefs[i].display_name;
+                break;
+            }
+        }
+        const int research_val = feat_value(snap_, 9, catalog_.feat_rule(9));
+        const std::string err = check_skill_book_requirements(
+            ab_disp, row.meta->upgrade_grade, row.meta->knowledge_min, research_val, ab_rank);
+        if (!err.empty()) {
+            footer_error_ = err;
+            footer_error_timer_ = 3.5f;
+            play_sound(UiSound::Denied);
+            return;
+        }
+        send_op(MenuOp::StudyBook, row.meta->classname.c_str());
+        play_sound(UiSound::Confirm);
+        return;
+    }
     if (row.meta->is_readable) {
         open_inspect_modal_for_selected(true);
         return;
@@ -923,7 +962,19 @@ void MenuSuite::on_key_down(const char* key_name, const char* context) {
     if (in_text || search_focused_) return;
 
     if (modal_ == ModalKind::Inspect) {
-        if (k == "f" || k == "enter" || k == "space") {
+        if (k == "w" || k == "uparrow") {
+            scroll_modal(-72.0f);
+        } else if (k == "s" || k == "downarrow") {
+            scroll_modal(72.0f);
+        } else if (k == "pgup") {
+            scroll_modal(-460.0f);
+        } else if (k == "pgdn") {
+            scroll_modal(460.0f);
+        } else if (k == "home") {
+            modal_scroll_px_ = 0.0f;
+        } else if (k == "end") {
+            modal_scroll_px_ = std::max(0.0f, modal_max_scroll_px_);
+        } else if (k == "f" || k == "enter" || k == "space") {
             modal_ = ModalKind::None;
             play_sound(UiSound::Close);
         }
@@ -1021,14 +1072,24 @@ void MenuSuite::on_key_down(const char* key_name, const char* context) {
         }
     } else if (tab_ == MenuTab::Journal) {
         if (k == "w" || k == "uparrow") {
-            if (j_selected_ > 0) { --j_selected_; rebuild_journal_view(); play_sound(UiSound::Move); }
+            if (j_selected_ > 0) { --j_selected_; letter_scroll_px_ = 0.0f; rebuild_journal_view(); play_sound(UiSound::Move); }
         } else if (k == "s" || k == "downarrow") {
-            if (j_selected_ + 1 < static_cast<int>(journal_rows_.size())) { ++j_selected_; rebuild_journal_view(); play_sound(UiSound::Move); }
+            if (j_selected_ + 1 < static_cast<int>(journal_rows_.size())) { ++j_selected_; letter_scroll_px_ = 0.0f; rebuild_journal_view(); play_sound(UiSound::Move); }
+        } else if (k == "pgup" && j_filter_ == JournalFilter::Letters) {
+            scroll_letter(-380.0f);
+        } else if (k == "pgdn" && j_filter_ == JournalFilter::Letters) {
+            scroll_letter(380.0f);
+        } else if (k == "home" && j_filter_ == JournalFilter::Letters) {
+            letter_scroll_px_ = 0.0f;
+        } else if (k == "end" && j_filter_ == JournalFilter::Letters) {
+            letter_scroll_px_ = std::max(0.0f, letter_max_scroll_px_);
         } else if (k == "a" || k == "leftarrow") {
             set_journal_filter(static_cast<JournalFilter>((static_cast<int>(j_filter_) + 3) % 4));
+            letter_scroll_px_ = 0.0f;
             play_sound(UiSound::Page);
         } else if (k == "d" || k == "rightarrow") {
             set_journal_filter(static_cast<JournalFilter>((static_cast<int>(j_filter_) + 1) % 4));
+            letter_scroll_px_ = 0.0f;
             play_sound(UiSound::Page);
         } else if ((k == "z" || k == "x") && j_filter_ != JournalFilter::Letters) {
             j_hub_filter_ = (j_hub_filter_ + (k == "z" ? 4 : 1)) % 5;
@@ -1152,16 +1213,21 @@ void MenuSuite::on_key_down(const char* key_name, const char* context) {
             if (char_hover_kind_ == 0) {
                 int col = char_hover_idx_ / 3, row = char_hover_idx_ % 3;
                 if (col > 0) char_hover_idx_ = (col - 1) * 3 + row;
+                else { char_hover_kind_ = 3; char_hover_idx_ = 0; }
             } else if (char_hover_kind_ == 1) {
                 int col = char_hover_idx_ / 4, row = char_hover_idx_ % 4;
                 if (col > 0) char_hover_idx_ = (col - 1) * 4 + row;
-            } else {
+                else { char_hover_kind_ = 3; char_hover_idx_ = 0; }
+            } else if (char_hover_kind_ == 2) {
                 char_hover_kind_ = 0;
                 char_hover_idx_ = 6;
             }
             play_sound(UiSound::Move);
         } else if (k == "d" || k == "rightarrow") {
-            if (char_hover_kind_ == 0) {
+            if (char_hover_kind_ == 3) {
+                char_hover_kind_ = 0;
+                char_hover_idx_ = 0;
+            } else if (char_hover_kind_ == 0) {
                 int col = char_hover_idx_ / 3, row = char_hover_idx_ % 3;
                 if (col < 2) char_hover_idx_ = (col + 1) * 3 + row;
                 else if (!owned_discs.empty()) { char_hover_kind_ = 2; char_hover_idx_ = owned_discs[0]; }
@@ -1173,6 +1239,51 @@ void MenuSuite::on_key_down(const char* key_name, const char* context) {
             play_sound(UiSound::Move);
         }
     }
+}
+
+void MenuSuite::step_tab(int dir) {
+    if (!open_ || dir == 0) return;
+    if (modal_ != ModalKind::None) {
+        modal_ = ModalKind::None;
+        modal_scroll_px_ = 0.0f;
+        play_sound(UiSound::Close);
+        return;
+    }
+    static constexpr MenuTab kOrder[4] = {
+        MenuTab::Inventory, MenuTab::Character, MenuTab::Journal, MenuTab::Upgrades
+    };
+    int cur = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (tab_ == kOrder[i]) { cur = i; break; }
+    }
+    if (cur < 0) cur = (dir > 0) ? 0 : 3;
+    else cur = (cur + (dir > 0 ? 1 : 3)) % 4;
+    toggle_or_switch(kOrder[cur]);
+}
+
+void MenuSuite::step_subtab(int dir) {
+    if (!open_ || dir == 0) return;
+    if (modal_ == ModalKind::Inspect) {
+        scroll_modal(dir > 0 ? 320.0f : -320.0f);
+        return;
+    }
+    if (tab_ == MenuTab::Inventory) {
+        const int n = static_cast<int>(ItemCategory::Count);
+        const int cur = static_cast<int>(category_);
+        set_category(static_cast<ItemCategory>((cur + (dir > 0 ? 1 : n - 1)) % n));
+        play_sound(UiSound::Page);
+    } else if (tab_ == MenuTab::Journal) {
+        // Left and right choose the filter; the triggers the district, or a page of a long letter.
+        if (j_filter_ == JournalFilter::Letters) scroll_letter(dir > 0 ? 380.0f : -380.0f);
+        else on_key_down(dir > 0 ? "x" : "z", "menu");
+    }
+}
+
+void MenuSuite::rotate_scene(float delta_yaw, float delta_pitch) {
+    if (!open_ || !scene_active_) return;
+    scene_yaw_ += delta_yaw;
+    scene_pitch_ = clampf(scene_pitch_ + delta_pitch, -42.0f, 42.0f);
+    scene_manual_ = true;
 }
 
 void MenuSuite::on_hud_click(const char* id, const char* button, float x, float y) {
@@ -1188,6 +1299,15 @@ void MenuSuite::on_hud_click(const char* id, const char* button, float x, float 
     // Aspect-ratio-safe mouse wheel hit-testing in 1920x1080 reference pixels
     if (btn == "mwheelup" || btn == "mwheeldown") {
         const int delta = (btn == "mwheelup") ? -1 : 1;
+        if (modal_ == ModalKind::Inspect) {
+            if (point_over_scene(rx, ry)) {
+                scene_zoom_ = clampf(scene_zoom_ - static_cast<float>(delta) * 0.12f, 0.85f, 1.75f);
+                scene_manual_ = true;
+            } else {
+                scroll_modal(static_cast<float>(delta) * 96.0f);
+            }
+            return;
+        }
         if (point_over_scene(rx, ry)) {
             scene_zoom_ = clampf(scene_zoom_ - static_cast<float>(delta) * 0.12f, 0.85f, 1.75f);
             scene_manual_ = true;
@@ -1209,6 +1329,8 @@ void MenuSuite::on_hud_click(const char* id, const char* button, float x, float 
             if (rx >= 148.0f && rx <= 764.0f && ry >= 260.0f && ry <= 910.0f) {
                 int max_scroll = std::max(0, static_cast<int>(journal_rows_.size()) - kJourVisibleRows);
                 j_scroll_ = std::clamp(j_scroll_ + delta * 2, 0, max_scroll);
+            } else if (j_filter_ == JournalFilter::Letters && rx >= 776.0f && rx <= 1800.0f && ry >= 260.0f && ry <= 920.0f) {
+                scroll_letter(static_cast<float>(delta) * 96.0f);
             }
         }
         return;
@@ -1351,6 +1473,12 @@ void MenuSuite::on_hud_click(const char* id, const char* button, float x, float 
         if (rose_.point_at(snap_, page.to_ref_x(x), page.to_ref_y(y))) play_sound(UiSound::Move);
         return;
     }
+    if (eid == "ms.ch.hist") {
+        char_hover_kind_ = 3;
+        char_hover_idx_ = 0;
+        play_sound(UiSound::Move);
+        return;
+    }
     if (eid.rfind("ms.ch.a", 0) == 0 && eid.size() > 7 && std::isdigit(static_cast<unsigned char>(eid[7]))) {
         int idx = std::atoi(eid.c_str() + 7);
         if (idx >= 0 && idx < kNumAttributes) { char_hover_kind_ = 0; char_hover_idx_ = idx; }
@@ -1437,7 +1565,10 @@ void MenuSuite::on_hud_hover(const char* id) {
         return;
     }
     if (tab_ == MenuTab::Character) {
-        if (hovered_id_.rfind("ms.ch.a", 0) == 0) {
+        if (hovered_id_ == "ms.ch.hist") {
+            char_hover_kind_ = 3;
+            char_hover_idx_ = 0;
+        } else if (hovered_id_.rfind("ms.ch.a", 0) == 0) {
             char_hover_kind_ = 0;
             char_hover_idx_ = std::clamp(std::atoi(hovered_id_.c_str() + 7), 0, kNumAttributes - 1);
         } else if (hovered_id_.rfind("ms.ch.b", 0) == 0) {
@@ -1857,11 +1988,9 @@ void MenuSuite::draw_shell(UiCanvas& canvas, float alpha, float y_off) {
         }
     }
 
-    char ident[96];
-    std::snprintf(ident, sizeof(ident), "%s  \xC2\xB7  %s",
-                  snap_.char_name[0] ? snap_.char_name : "Fledgling",
-                  snap_.clan_name[0] ? snap_.clan_name : clan_name_from_id(snap_.clan_id));
-    canvas.text("ms.hdr.id", ident, mf.x(156.0f), hdr_cy, mul_alpha(kReadableMuted, alpha),
+    const std::string ident = std::string(snap_.char_name[0] ? snap_.char_name : "Fledgling") + "  \xC2\xB7  " +
+                              (snap_.clan_name[0] ? snap_.clan_name : clan_name_from_id(snap_.clan_id));
+    canvas.text("ms.hdr.id", ident.c_str(), mf.x(156.0f), hdr_cy, mul_alpha(kReadableMuted, alpha),
                 mf.font(18.0f), font_detail_.c_str(), 400, BLSE_FONT_ITALIC, 0, 1, Z + 14);
 
     const std::string area = place_name();
@@ -1918,7 +2047,7 @@ void MenuSuite::draw_shell(UiCanvas& canvas, float alpha, float y_off) {
         const int n = (tab_ == MenuTab::Journal || tab_ == MenuTab::Upgrades) ? 5 : (tab_closes_menus_ ? 3 : 4);
         float total = 0.0f;
         for (int i = 0; i < n; ++i) {
-            total += std::max(26.0f, text_w_ref(canvas, mf, ps[i].key, mf.font(14.0f), text, 700) + 14.0f) + 9.0f +
+            total += std::max(26.0f, text_w_ref(canvas, mf, display_key_hint(ps[i].key), mf.font(14.0f), text, 700) + 14.0f) + 9.0f +
                      text_w_ref(canvas, mf, ps[i].label, mf.font(18.0f), text, 400) + (i + 1 < n ? 30.0f : 0.0f);
         }
         float px = 1764.0f - total;
@@ -1957,6 +2086,99 @@ std::string row_name(const ItemCatalogMeta& m, int count) {
     return count > 1 ? m.display_name + "  (" + std::to_string(count) + ")" : m.display_name;
 }
 bool ammo_empty(int clip, int reserve) { return (clip >= 0 || reserve >= 0) && clip <= 0 && reserve <= 0; }
+
+// The first `count` lines of a text as it wraps at `w` (screen px), with "..." at the end if there is more.
+std::string first_lines(UiCanvas& canvas, const std::string& full, size_t count, float w, int px, const char* face, int flags) {
+    static std::string made_of, made;
+    static float made_w = 0.0f;
+    static int made_px = 0;
+    if (full == made_of && made_w == w && made_px == px) return made;
+    bool measured = true;
+    const auto fits = [&](const std::string& line) {
+        float tw = 0.0f, th = 0.0f;
+        if (line.empty()) return true;
+        if (canvas.measure_text(line.c_str(), px, face, 400, flags, tw, th)) return tw <= w;
+        measured = false;
+        return static_cast<float>(line.size()) * static_cast<float>(px) * 0.5f <= w;
+    };
+    const std::vector<std::string> lines = wrap_lines(full, fits);
+    std::string out;
+    for (size_t i = 0; i < lines.size() && i < count; ++i) {
+        std::string line = lines[i];
+        if (i + 1 == count && lines.size() > count) {
+            const char* dots = "\xE2\x80\xA6";
+            while (!line.empty() && !fits(line + dots)) {
+                const size_t cut = line.find_last_of(' ');
+                if (cut == std::string::npos) break;
+                line.resize(cut);
+            }
+            while (!line.empty() && (line.back() == ' ' || line.back() == ',' || line.back() == '.')) line.pop_back();
+            line += dots;
+        }
+        if (i) out += '\n';
+        out += line;
+    }
+    made_of = measured ? full : std::string();
+    made = out;
+    made_w = w;
+    made_px = px;
+    return out;
+}
+
+// A text of any length in a window that scrolls (`scroll` and `max_scroll` in reference px), with its bar at the right.
+// It is drawn line by line: a text that starts above the screen would not be drawn at all. Returns its whole height.
+float draw_scrolling_text(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, const std::string& full, float x, float y,
+                          float w, float h, float y_off, float size, float spacing, uint32_t color, float alpha,
+                          const char* face, int z, float bar_x, float& scroll, float& max_scroll) {
+    static std::vector<std::string> lines;
+    static std::string made_of;
+    static float made_w = 0.0f, line_h = 0.0f;
+    static int made_px = 0;
+    const int px = mf.font(size);
+    const std::string key = std::string(face ? face : "") + '\n' + lang::tr(full.c_str());
+    if (key != made_of || made_w != mf.dw(w) || made_px != px) {
+        bool measured = true;
+        lines = wrap_lines(lang::tr(full.c_str()), [&](const std::string& line) {
+            float tw = 0.0f, th = 0.0f;
+            if (line.empty()) return true;
+            if (canvas.measure_text(line.c_str(), px, face, 400, 0, tw, th)) return tw <= mf.dw(w);
+            measured = false;
+            return static_cast<float>(line.size()) * size * 0.5f <= w;
+        });
+        float tw = 0.0f, one = 0.0f, two = 0.0f;
+        line_h = size * MenuFrame::kEmToCell * spacing;
+        if (canvas.measure_text("A", px, face, 400, 0, tw, one, 0.0f, spacing) &&
+            canvas.measure_text("A\nA", px, face, 400, 0, tw, two, 0.0f, spacing) && two > one)
+            line_h = (two - one) * mf.h / mf.fit;
+        made_of = measured ? key : std::string();
+        made_w = mf.dw(w);
+        made_px = px;
+    }
+    const float total = static_cast<float>(lines.size()) * line_h;
+    max_scroll = total > h ? total - h + 16.0f : 0.0f;
+    scroll = clampf(scroll, 0.0f, max_scroll);
+
+    const ClipRect clip{true, mf.x(x - 4.0f), mf.y(y) + y_off, mf.dw(w + 8.0f), mf.dh(h)};
+    char id[40];
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const float at = y - scroll + static_cast<float>(i) * line_h;
+        if (at > y + h) break;
+        if (at + line_h < y || lines[i].empty()) continue;
+        std::snprintf(id, sizeof(id), "%s%u", prefix, static_cast<unsigned>(i));
+        canvas.text(id, lines[i].c_str(), mf.x(x), mf.y(at) + y_off, mul_alpha(color, alpha), px, face, 400, 0, 0, 0, z, 0.0f, 1.0f, false, clip);
+    }
+    if (max_scroll > 0.0f) {
+        const float track = mf.dh(h);
+        const float thumb = std::max(mf.dh(30.0f), track * clampf(h / total, 0.0f, 1.0f));
+        std::snprintf(id, sizeof(id), "%s.bt", prefix);
+        canvas.box(id, mf.x(bar_x), mf.y(y) + y_off, mf.dw(4.0f), track, mul_alpha(0xC9A35C24u, alpha), 0, z + 1, mf.dh(2.0f));
+        std::snprintf(id, sizeof(id), "%s.bb", prefix);
+        canvas.box(id, mf.x(bar_x), mf.y(y) + y_off + (track - thumb) * scroll / max_scroll, mf.dw(4.0f), thumb,
+                   mul_alpha(theme::kGilt, alpha * 0.88f), 0, z + 2, mf.dh(2.0f));
+    }
+    return total;
+}
+
 } // namespace
 
 void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, float dt) {
@@ -2247,7 +2469,8 @@ void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, f
         ? &filtered_items_[static_cast<size_t>(inv_selected_)] : nullptr;
     const ItemCatalogMeta* sm = sel_row ? sel_row->meta : nullptr;
 
-    update_3d_scene(canvas.viewport(), sm, dt, alpha, modal_ == ModalKind::Inspect);
+    const bool hide_3d_for_reader = (modal_ == ModalKind::Inspect && sm && (sm->is_readable || sm->is_skill_book));
+    update_3d_scene(canvas.viewport(), hide_3d_for_reader ? nullptr : sm, dt, alpha, modal_ == ModalKind::Inspect);
 
     if (sm) {
         if (!scene_active_) {
@@ -2291,6 +2514,18 @@ void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, f
         } else if (sm->blood_restored > 0) {
             stats.push_back({"RESTORES", "+" + std::to_string(sm->blood_restored) + " Blood", kInkBlood});
             stats.push_back({"CARRIED", std::to_string(sel_row->count), theme::kBone});
+        } else if (sm->is_chalice) {
+            stats.push_back({"EFFECT", "Stored Vitae", kInkBlood});
+        } else if (sm->is_skill_book) {
+            std::string ab = sm->upgrade_ability;
+            for (const auto& def : kAbilityDefs) {
+                if (_stricmp(def.internal_name, ab.c_str()) == 0) { ab = def.display_name; break; }
+            }
+            stats.push_back({"TRAINS", "+1 " + ab, theme::kGilt});
+            if (sm->knowledge_min > 0) {
+                const int res = feat_value(snap_, 9, catalog_.feat_rule(9));
+                stats.push_back({"RESEARCH", std::to_string(sm->knowledge_min), res >= sm->knowledge_min ? theme::kBone : kInkBlood});
+            }
         } else if (sm->category == ItemCategory::Occult) {
             stats.push_back({"EFFECT", "Passive", theme::kBone});
         } else {
@@ -2394,9 +2629,11 @@ void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, f
                                       sm->category == ItemCategory::Armor);
     const bool already_equipped = sel_row && is_equippable && ((sel_row->flags & (kItemFlagEquipped | kItemFlagWorn)) != 0);
     const char* act1_lbl = !sm ? "Equip"
+                         : (sm->is_chalice ? "Drink"
+                         : (sm->is_skill_book ? "Study"
                          : (sm->is_readable ? "Read"
                          : (sm->is_consumable ? "Drink"
-                         : (is_equippable ? (sm->category == ItemCategory::Armor ? "Wear" : "Equip") : "Inspect")));
+                         : (is_equippable ? (sm->category == ItemCategory::Armor ? "Wear" : "Equip") : "Inspect")))));
     const bool can_drop = sm && sm->is_droppable && !sm->is_quest;
 
     float px = 64.0f;
@@ -2404,7 +2641,7 @@ void MenuSuite::draw_inventory_tab(UiCanvas& canvas, float alpha, float y_off, f
                          sm && !already_equipped, hovered_id_ == "ms.act.1", text, Z + 14);
     px = draw_key_prompt(canvas, mf, "ms.ka2", "ms.act.2", "R", "Drop", px, bar_cy, alpha,
                          can_drop, hovered_id_ == "ms.act.2", text, Z + 14);
-    px = draw_key_prompt(canvas, mf, "ms.ka3", "ms.act.3", "F", (sm && sm->is_readable) ? "Read in full" : "Inspect",
+    px = draw_key_prompt(canvas, mf, "ms.ka3", "ms.act.3", "F", (sm && (sm->is_readable || sm->is_skill_book)) ? "Read in full" : "Inspect",
                          px, bar_cy, alpha, sm != nullptr, hovered_id_ == "ms.act.3", text, Z + 14);
     px += 14.0f;
     draw_key_prompt(canvas, mf, "ms.ka4", nullptr, "Tab", tab_closes_menus_ ? "Close" : "Back", px, bar_cy, alpha * 0.8f,
@@ -2445,13 +2682,14 @@ void MenuSuite::draw_rose_sheet(UiCanvas& canvas, float alpha, float dt) {
     p.rules = &rules_;
     p.clan = snap_.clan_name[0] ? snap_.clan_name : clan_name_from_id(snap_.clan_id);
     p.place = place_name();
+    p.history_id = player_history_id_;
     p.font_display = font_display_.c_str();
     p.font_text = font_text_.c_str();
     p.font_caps = font_caps_.c_str();
     p.tab_does = tab_closes_menus_ ? "Close" : "Back";
     p.hovered = &hovered_id_;
     p.still = preview_mode_;
-    p.as_list = list_shown_ || (host_ && BLSE_HOST_HAS(host_, key_state) && host_->key_state &&
+    p.as_list = list_shown_ || list_held_ || (host_ && BLSE_HOST_HAS(host_, key_state) && host_->key_state &&
                                 host_->key_state(host_->context, "ALT") == 1); // either Alt
     rose_.draw(canvas, p, alpha, dt);
 }
@@ -2530,6 +2768,30 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
     std::snprintf(abuf, sizeof(abuf), "%d", snap_.armor_rating);
     canvas.text("ms.ch.ar", abuf, mf.x(516.0f), mf.y(804.0f) + y_off,
                 mul_alpha(theme::kBone, alpha), mf.font(22.0f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+
+    // Clickable / focusable Character History row (hover/click to see Description, Advantage & Penalty)
+    {
+        const HistoryDef* hdef = catalog_.find_history_by_id(player_history_id_);
+        const bool hsel = (char_hover_kind_ == 3);
+        const float hy = mf.y(846.0f) + y_off;
+        canvas.box("ms.ch.hist", mf.x(180.0f), hy, mf.dw(348.0f), mf.dh(60.0f),
+                   hsel ? mul_alpha(0xC9A35C2Cu, alpha) : 0x00000000u, 0, Z + 3, 0.0f,
+                   hsel ? mul_alpha(0xC9A35C04u, alpha) : 0x00000000u,
+                   hsel ? BLSE_GRADIENT_HORIZONTAL : BLSE_GRADIENT_NONE);
+        canvas.clickable("ms.ch.hist", true);
+        if (hsel) {
+            canvas.box("ms.ch.hsel", mf.x(180.0f), hy, mf.dw(2.0f), mf.dh(60.0f),
+                       mul_alpha(0xD9B46BE8u, alpha), 0, Z + 4);
+        }
+        canvas.text("ms.ch.hsl", "HISTORY", mf.x(188.0f), mf.y(862.0f) + y_off,
+                    mul_alpha(hsel ? theme::kBone : theme::kGiltCaption, alpha), mf.font(13.0f),
+                    font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+        const char* hname = (hdef && !hdef->name.empty()) ? hdef->name.c_str() : "None";
+        canvas.text("ms.ch.hsv", hname, mf.x(188.0f), mf.y(888.0f) + y_off,
+                    mul_alpha(hdef ? (hsel ? 0xFFF4DEFFu : theme::kBone) : kReadableMuted, alpha),
+                    fit_px(canvas, mf, hname, 19.5f, font_detail_.c_str(), hdef ? 700 : 400, 330.0f),
+                    font_detail_.c_str(), hdef ? 700 : 400, hdef ? 0 : BLSE_FONT_ITALIC, 0, 1, Z + 5);
+    }
 
     canvas.line("ms.ch.d1", mf.x(564.0f), mf.y(176.0f) + y_off, mf.x(564.0f), mf.y(912.0f) + y_off,
                 mul_alpha(theme::kGiltFaint, alpha), 1, Z + 2);
@@ -2627,47 +2889,94 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
         }
     }
 
-    // Open borderless Selected Trait Detail section (top hairline divider instead of nested box)
-    const StatMetaInfo* cur_def = &kAttributeDefs[0];
-    int cur_val = 0;
-    int cur_idx = 0;
-    if (char_hover_kind_ == 0) {
-        int i = std::clamp(char_hover_idx_, 0, kNumAttributes - 1);
-        cur_def = &kAttributeDefs[i];
-        cur_idx = i;
-        cur_val = snap_.attributes[i];
-    } else if (char_hover_kind_ == 1) {
-        int i = std::clamp(char_hover_idx_, 0, kNumAbilities - 1);
-        cur_def = &kAbilityDefs[i];
-        cur_idx = i;
-        cur_val = snap_.abilities[i];
-    } else {
-        int i = std::clamp(char_hover_idx_, 0, kNumDisciplines - 1);
-        cur_def = &kDisciplineDefs[i];
-        cur_idx = i;
-        cur_val = snap_.disciplines[i];
-    }
-
+    // Open borderless Selected Trait / History Detail section (top hairline divider instead of nested box)
     canvas.line("ms.ch.dtl", mf.x(588.0f), mf.y(726.0f) + y_off, mf.x(1366.0f), mf.y(726.0f) + y_off,
                 mul_alpha(0xC9A35C3Cu, alpha), 1, Z + 3);
-    canvas.text("ms.ch.dtn", cur_def->display_name, mf.x(588.0f), mf.y(758.0f) + y_off,
-                mul_alpha(theme::kBone, alpha), mf.font(22.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+    if (char_hover_kind_ == 3) {
+        const HistoryDef* hdef = catalog_.find_history_by_id(player_history_id_);
+        const char* htitle = (hdef && !hdef->name.empty()) ? hdef->name.c_str() : "No History";
+        canvas.text("ms.ch.dtn", htitle, mf.x(588.0f), mf.y(756.0f) + y_off,
+                    mul_alpha(theme::kBone, alpha), mf.font(22.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+        canvas.text("ms.ch.dtc", "CHARACTER HISTORY", mf.x(1366.0f), mf.y(756.0f) + y_off,
+                    mul_alpha(theme::kGiltCaption, alpha), mf.font(13.5f), font_display_.c_str(), 700, 0, 2, 1, Z + 5);
+        if (hdef) {
+            if (!hdef->advantage.empty() || !hdef->penalty.empty()) {
+                // Split Advantages (left) & Penalties (right) below a compact narrative blurb.
+                if (!hdef->description.empty()) {
+                    // Two whole lines; a longer text ends in "...".
+                    const std::string blurb = first_lines(canvas, lang::tr(hdef->description.c_str()), 2, mf.dw(778.0f), mf.font(16.0f),
+                                                          font_detail_.c_str(), BLSE_FONT_ITALIC);
+                    canvas.text("ms.ch.dth", blurb.c_str(), mf.x(588.0f), mf.y(775.0f) + y_off,
+                                mul_alpha(kReadableMuted, alpha), mf.font(16.0f),
+                                font_detail_.c_str(), 400, BLSE_FONT_ITALIC, 0, 0, Z + 5, 0.0f, 1.10f);
+                }
+                const float fx_y = mf.y(844.0f) + y_off;
+                const std::string adv = hdef->advantage.empty() ? std::string("None") : hdef->advantage;
+                const std::string pen = hdef->penalty.empty() ? std::string("None") : hdef->penalty;
+                canvas.text("ms.ch.hal", "ADVANTAGE", mf.x(588.0f), fx_y,
+                            mul_alpha(theme::kGilt, alpha), mf.font(12.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+                const ClipRect aclip{true, mf.x(588.0f), fx_y + mf.dh(12.0f), mf.dw(376.0f), mf.dh(72.0f)};
+                canvas.text("ms.ch.hat", adv.c_str(), mf.x(588.0f), fx_y + mf.dh(13.0f),
+                            mul_alpha(theme::kBone, alpha), mf.font(16.5f), font_detail_.c_str(), 400, 0, 0, 0, Z + 5,
+                            mf.dw(376.0f), 1.12f, false, aclip);
+                canvas.text("ms.ch.hpl", "PENALTY", mf.x(986.0f), fx_y,
+                            mul_alpha(theme::kAlarm, alpha), mf.font(12.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
+                const ClipRect pclip{true, mf.x(986.0f), fx_y + mf.dh(12.0f), mf.dw(380.0f), mf.dh(72.0f)};
+                canvas.text("ms.ch.hpt", pen.c_str(), mf.x(986.0f), fx_y + mf.dh(13.0f),
+                            mul_alpha(theme::kBone, alpha), mf.font(16.5f), font_detail_.c_str(), 400, 0, 0, 0, Z + 5,
+                            mf.dw(380.0f), 1.12f, false, pclip);
+            } else {
+                const ClipRect hclip{true, mf.x(588.0f), mf.y(784.0f) + y_off, mf.dw(778.0f), mf.dh(116.0f)};
+                canvas.text("ms.ch.dth", hdef->description.c_str(), mf.x(588.0f), mf.y(786.0f) + y_off,
+                            mul_alpha(theme::kToastDetail, alpha), mf.font(19.0f),
+                            font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(778.0f), 1.18f, false, hclip);
+            }
+        } else {
+            const ClipRect hclip{true, mf.x(588.0f), mf.y(784.0f) + y_off, mf.dw(778.0f), mf.dh(116.0f)};
+            canvas.text("ms.ch.dth", "You began your unlife with your clan's default traits, without a special history.",
+                        mf.x(588.0f), mf.y(786.0f) + y_off, mul_alpha(kReadableMuted, alpha), mf.font(19.5f),
+                        font_detail_.c_str(), 400, BLSE_FONT_ITALIC, 0, 0, Z + 5, mf.dw(778.0f), 1.20f, false, hclip);
+        }
+    } else {
+        const StatMetaInfo* cur_def = &kAttributeDefs[0];
+        int cur_val = 0;
+        int cur_idx = 0;
+        if (char_hover_kind_ == 0) {
+            int i = std::clamp(char_hover_idx_, 0, kNumAttributes - 1);
+            cur_def = &kAttributeDefs[i];
+            cur_idx = i;
+            cur_val = snap_.attributes[i];
+        } else if (char_hover_kind_ == 1) {
+            int i = std::clamp(char_hover_idx_, 0, kNumAbilities - 1);
+            cur_def = &kAbilityDefs[i];
+            cur_idx = i;
+            cur_val = snap_.abilities[i];
+        } else {
+            int i = std::clamp(char_hover_idx_, 0, kNumDisciplines - 1);
+            cur_def = &kDisciplineDefs[i];
+            cur_idx = i;
+            cur_val = snap_.disciplines[i];
+        }
 
-    const int cur_max = stat_max_value(char_hover_kind_, cur_idx);
-    const int next_cost = rules_.cost(char_hover_kind_, cur_idx, cur_val);
-    char cbuf[64];
-    if (cur_max == 0) std::snprintf(cbuf, sizeof(cbuf), "CLAN LOCKED");
-    else if (cur_val >= cur_max) std::snprintf(cbuf, sizeof(cbuf), "MAXED  (%d / %d)", cur_val, cur_max);
-    else std::snprintf(cbuf, sizeof(cbuf), "RAISE TO %d:  %d XP", cur_val + 1, next_cost);
-    uint32_t cost_col = (cur_val >= cur_max) ? theme::kGiltCaption : (snap_.xp >= next_cost ? theme::kGilt : kReadableMuted);
-    canvas.text("ms.ch.dtc", cbuf, mf.x(1366.0f), mf.y(758.0f) + y_off,
-                mul_alpha(cost_col, alpha), mf.font(16.0f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+        canvas.text("ms.ch.dtn", cur_def->display_name, mf.x(588.0f), mf.y(758.0f) + y_off,
+                    mul_alpha(theme::kBone, alpha), mf.font(22.0f), font_display_.c_str(), 700, 0, 0, 1, Z + 5);
 
-    std::string help = catalog_.stat_help_text(cur_def->internal_name);
-    const ClipRect hclip{true, mf.x(588.0f), mf.y(784.0f) + y_off, mf.dw(778.0f), mf.dh(116.0f)};
-    canvas.text("ms.ch.dth", help.c_str(), mf.x(588.0f), mf.y(786.0f) + y_off,
-                mul_alpha(theme::kToastDetail, alpha), mf.font(20.0f),
-                font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(778.0f), 1.20f, false, hclip);
+        const int cur_max = stat_max_value(char_hover_kind_, cur_idx);
+        const int next_cost = rules_.cost(char_hover_kind_, cur_idx, cur_val);
+        char cbuf[64];
+        if (cur_max == 0) std::snprintf(cbuf, sizeof(cbuf), "CLAN LOCKED");
+        else if (cur_val >= cur_max) std::snprintf(cbuf, sizeof(cbuf), "MAXED  (%d / %d)", cur_val, cur_max);
+        else std::snprintf(cbuf, sizeof(cbuf), "RAISE TO %d:  %d XP", cur_val + 1, next_cost);
+        uint32_t cost_col = (cur_val >= cur_max) ? theme::kGiltCaption : (snap_.xp >= next_cost ? theme::kGilt : kReadableMuted);
+        canvas.text("ms.ch.dtc", cbuf, mf.x(1366.0f), mf.y(758.0f) + y_off,
+                    mul_alpha(cost_col, alpha), mf.font(16.0f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
+
+        std::string help = catalog_.stat_help_text(cur_def->internal_name);
+        const ClipRect hclip{true, mf.x(588.0f), mf.y(784.0f) + y_off, mf.dw(778.0f), mf.dh(116.0f)};
+        canvas.text("ms.ch.dth", help.c_str(), mf.x(588.0f), mf.y(786.0f) + y_off,
+                    mul_alpha(theme::kToastDetail, alpha), mf.font(20.0f),
+                    font_detail_.c_str(), 400, 0, 0, 0, Z + 5, mf.dw(778.0f), 1.20f, false, hclip);
+    }
 
     canvas.line("ms.ch.d2", mf.x(1392.0f), mf.y(176.0f) + y_off, mf.x(1392.0f), mf.y(912.0f) + y_off,
                 mul_alpha(theme::kGiltFaint, alpha), 1, Z + 2);
@@ -2927,12 +3236,13 @@ void MenuSuite::draw_journal_tab(UiCanvas& canvas, float alpha, float y_off) {
                        alpha, theme::kGilt, Z + 4);
 
     if (sel.is_letter && sel.imeta) {
-        const float letter_x = mf.x(kRightCenterX - 390.0f);
-        const float letter_w = mf.dw(780.0f);
-        const ClipRect rclip{true, letter_x - mf.dw(4.0f), mf.y(292.0f) + y_off, letter_w + mf.dw(8.0f), mf.dh(584.0f)};
-        canvas.text("ms.jc.bd", sel.imeta->description.c_str(), letter_x, mf.y(296.0f) + y_off,
-                    mul_alpha(theme::kBone, alpha), mf.font(23.0f), font_detail_.c_str(),
-                    400, 0, 0, 0, Z + 5, letter_w, 1.28f, false, rclip);
+        if (letter_scroll_key_ != sel.key) {
+            letter_scroll_key_ = sel.key;
+            letter_scroll_px_ = 0.0f;
+        }
+        draw_scrolling_text(canvas, mf, "ms.jc.bd", sel.imeta->description.empty() ? "No text." : sel.imeta->description,
+                            kRightCenterX - 390.0f, 294.0f, 760.0f, 576.0f, y_off, 22.0f, 1.26f, theme::kBone, alpha,
+                            font_detail_.c_str(), Z + 5, kRightCenterX + 386.0f, letter_scroll_px_, letter_max_scroll_px_);
         return;
     }
 
@@ -3172,15 +3482,9 @@ void MenuSuite::draw_tween_menu(UiCanvas& canvas, float alpha, float y_off, floa
 
     const float fcy = mf.y(1014.0f);
     const std::string area = place_name();
-    char ident[128];
-    if (!area.empty()) {
-        std::snprintf(ident, sizeof(ident), "%s  \xC2\xB7  %s  \xC2\xB7  %s",
-                      snap_.char_name[0] ? snap_.char_name : "Fledgling", clan_lbl, area.c_str());
-    } else {
-        std::snprintf(ident, sizeof(ident), "%s  \xC2\xB7  %s",
-                      snap_.char_name[0] ? snap_.char_name : "Fledgling", clan_lbl);
-    }
-    canvas.text("ms.tw.id", ident, mf.x(156.0f), fcy, mul_alpha(kReadableMuted, alpha),
+    std::string ident = std::string(snap_.char_name[0] ? snap_.char_name : "Fledgling") + "  \xC2\xB7  " + clan_lbl;
+    if (!area.empty()) ident += "  \xC2\xB7  " + area;
+    canvas.text("ms.tw.id", ident.c_str(), mf.x(156.0f), fcy, mul_alpha(kReadableMuted, alpha),
                 mf.font(19.0f), font_detail_.c_str(), 400, BLSE_FONT_ITALIC, 0, 1, Z + 12);
 
     // Center key hints
@@ -3638,13 +3942,13 @@ void MenuSuite::draw_modal(UiCanvas& canvas, float alpha) {
     auto centred_prompts = [&](const Prompt* ps, int n, float cy) {
         float total = 0.0f;
         for (int i = 0; i < n; ++i) {
-            const float kw = std::max(26.0f, text_w_ref(canvas, mf, ps[i].key, mf.font(14.0f), text, 700) + 14.0f);
+            const float kw = std::max(26.0f, text_w_ref(canvas, mf, display_key_hint(ps[i].key), mf.font(14.0f), text, 700) + 14.0f);
             total += kw + 9.0f + text_w_ref(canvas, mf, ps[i].label, mf.font(18.0f), text, 400) + (i + 1 < n ? 30.0f : 0.0f);
         }
         float x = 960.0f - total * 0.5f;
         for (int i = 0; i < n; ++i) {
             x = draw_key_prompt(canvas, mf, ps[i].prefix, ps[i].hit, ps[i].key, ps[i].label, x, cy, alpha,
-                                true, hovered_id_ == ps[i].hit, text, Z + 12);
+                                true, ps[i].hit && hovered_id_ == ps[i].hit, text, Z + 12);
         }
     };
 
@@ -3659,9 +3963,10 @@ void MenuSuite::draw_modal(UiCanvas& canvas, float alpha) {
         canvas.needle_rule("ms.mod.rl", mf.x(960.0f), mf.y(y0 + 82.0f), mf.dw(260.0f), mf.dw(380.0f),
                            alpha, theme::kGilt, Z + 11);
 
-        // The item on a soft glow (its 3D model when there is one; the picture otherwise). Documents skip
-        // it and give the page to their text.
-        if (!meta.is_readable) {
+        const bool doc_layout = meta.is_readable || meta.is_skill_book;
+        // The item on a soft glow (its 3D model when there is one; the picture otherwise). Documents & books
+        // skip it and give the entire page to their scrollable text so no 3D model ever covers words.
+        if (!doc_layout) {
             draw_chrome(canvas, "ms.mod.bl", chrome::k_backlight,
                         mf.x(710.0f), mf.y(y0 + 104.0f), mf.dw(500.0f), mf.dh(410.0f),
                         mul_alpha(0xFFFFFFFFu, alpha), Z + 9);
@@ -3687,15 +3992,33 @@ void MenuSuite::draw_modal(UiCanvas& canvas, float alpha) {
                        mul_alpha(0xC9A35C30u, alpha), 0, Z + 10);
         }
 
-        const float desc_top = meta.is_readable ? (y0 + 112.0f) : (y0 + 590.0f);
-        const float desc_h   = meta.is_readable ? 610.0f : 150.0f;
-        const ClipRect mclip{true, mf.x(x0 + 76.0f), mf.y(desc_top), mf.dw(w - 152.0f), mf.dh(desc_h)};
-        canvas.text("ms.mod.tx", meta.description.c_str(), mf.x(x0 + 80.0f), mf.y(desc_top),
-                    mul_alpha(theme::kToastDetail, alpha), mf.font(21.0f), text,
-                    400, 0, 0, 0, Z + 11, mf.dw(w - 160.0f), 1.22f, false, mclip);
+        const float desc_top = doc_layout ? (y0 + 108.0f) : (y0 + 586.0f);
+        const float desc_h   = doc_layout ? 612.0f : 158.0f;
+        const float total_h = draw_scrolling_text(canvas, mf, "ms.mod.tx",
+                                                  meta.description.empty() ? "No description available." : meta.description,
+                                                  x0 + 78.0f, desc_top, w - 172.0f, desc_h, 0.0f, 21.0f, 1.24f, theme::kToastDetail,
+                                                  alpha, text, Z + 11, x0 + w - 58.0f, modal_scroll_px_, modal_max_scroll_px_);
+        const bool scrollable = (modal_max_scroll_px_ > 1.0f);
+        if (scrollable) {
+            const int total_pages = std::max(2, static_cast<int>(std::ceil(total_h / desc_h)));
+            const int cur_page = modal_scroll_px_ >= modal_max_scroll_px_ - 1.0f ? total_pages
+                : std::clamp(1 + static_cast<int>((modal_scroll_px_ + desc_h * 0.35f) / desc_h), 1, total_pages);
+            char pbuf[40];
+            std::snprintf(pbuf, sizeof(pbuf), "%d / %d", cur_page, total_pages);
+            canvas.text("ms.mod.pg", pbuf, mf.x(x0 + w - 66.0f), mf.y(y0 + h - 40.0f),
+                        mul_alpha(theme::kGiltCaption, alpha * 0.90f), mf.font(14.0f), caps, 700, 0, 2, 1, Z + 12);
+        }
 
-        const Prompt ps[1] = {{"ms.mod.k1", "ms.mod.cl", "Esc", "Close"}};
-        centred_prompts(ps, 1, mf.y(y0 + h - 40.0f));
+        if (scrollable) {
+            const Prompt ps[2] = {
+                {"ms.mod.k0", nullptr, "W/S / Wheel", "Scroll"},
+                {"ms.mod.k1", "ms.mod.cl", "Esc", "Close"},
+            };
+            centred_prompts(ps, 2, mf.y(y0 + h - 40.0f));
+        } else {
+            const Prompt ps[1] = {{"ms.mod.k1", "ms.mod.cl", "Esc", "Close"}};
+            centred_prompts(ps, 1, mf.y(y0 + h - 40.0f));
+        }
     }
 }
 
