@@ -1602,6 +1602,7 @@ void register_dynamic_mcm_json(const std::string& json_text) {
         for (char& c : m.id) c = (c == ' ') ? '_' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     if (m.ini_path.empty()) m.ini_path = ovr_path;
+    g.mcm.update_mod(m); // an open menu shows it too
     for (auto& existing : g.mcm_dynamic_mods) {
         if (_stricmp(existing.id.c_str(), m.id.c_str()) == 0) {
             existing = std::move(m);

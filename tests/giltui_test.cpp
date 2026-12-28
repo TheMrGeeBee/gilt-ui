@@ -5439,6 +5439,219 @@ void test_languages() {
 }
 
 // What the settings menu finds in mod folders: added languages, and scripts that want to hear of changes.
+// A mod that sends its pages again while the menu is open
+void test_mcm_update_while_open() {
+    MockHostState mock;
+    BLSE_HostAPI host = make_mock_host(mock);
+    giltui::UiCanvas canvas;
+    canvas.attach(&host);
+    giltui::UiViewport vp;
+    vp.update(1920, 1080);
+    const auto voices = [](const char* list, const char* first_page, const char* id = "voices") {
+        giltui::McmMod m;
+        m.id = id;
+        CHECK(giltui::mcm_parse_schema_json(std::string("{\"name\":\"Voices\",\"pages\":[") + first_page +
+            "{\"name\":\"Voice\",\"controls\":[{\"type\":\"toggle\",\"section\":\"Main\",\"key\":\"all\",\"default\":\"0\"},"
+            "{\"type\":\"choice\",\"section\":\"Main\",\"key\":\"voice\",\"default\":\"a\",\"choices\":[" + list + "]},"
+            "{\"type\":\"slider\",\"section\":\"Main\",\"key\":\"vol\",\"min\":0,\"max\":10,\"step\":1,\"default\":\"5\"},"
+            "{\"type\":\"hotkey\",\"section\":\"Main\",\"key\":\"talk\",\"default\":\"T\"}]}]}", "", m));
+        return m;
+    };
+    const char* const kOther = "{\"name\":\"Other\",\"controls\":[{\"type\":\"toggle\",\"section\":\"Main\",\"key\":\"x\"}]},";
+    giltui::McmMod before = voices("\"a\",\"b\"", kOther), after = voices("\"a\",\"b\",\"c\",\"d\"", kOther);
+    // The value on disk wins over the one in the pages
+    namespace fs = std::filesystem;
+    fs::create_directories("build/mcm_update");
+    { std::ofstream("build/mcm_update/voices.ini") << "[Main]\nall = 0\nvoice = b\n"; }
+    after.ini_path = L"build\\mcm_update\\voices.ini";
+    before.ini_path = after.ini_path;
+
+    giltui::McmScreen mcm;
+    std::string heard;
+    mcm.set_apply_callback([&](const giltui::McmApplyEvent& ev) {
+        if (ev.control->key != "all") return;
+        mcm.update_mod(after); // the mod answers while its change is being applied ...
+        heard = ev.mod->id + "." + ev.control->key + "=" + ev.control->value; // ... which still goes on with the old page
+    });
+    const auto draw = [&](bool held = false) {
+        canvas.begin_frame(vp);
+        mcm.draw(canvas, 0.016f, 0.5f, 0.5f, held);
+        canvas.end_frame();
+    };
+    const auto choices = [&] { return mcm.mods()[0].pages[static_cast<size_t>(mcm.selected_page())].controls[1].choices.size(); };
+    mcm.update_mod(after); // closed: nothing is kept for later
+    mcm.open_with_mods({before});
+    draw();
+    CHECK(mcm.select_mod_and_page("voices", "Voice") && mcm.selected_page() == 1 && choices() == 2);
+    mcm.on_hud_hover("mcm.r0");
+    CHECK(mcm.on_hud_click("mcm.r0", "MOUSE1", 0.4f, 0.3f));
+    CHECK(heard == "voices.all=1" && choices() == 2);
+    draw();
+    CHECK(choices() == 4 && mcm.selected_mod() == 0 && mcm.selected_page() == 1);
+    const auto& now = mcm.mods()[0].pages[1].controls;
+    CHECK(now[0].value == "1" && now[1].value == "b"); // the switch just saved, and the voice
+
+    // Not while a slider is dragged or a key is chosen
+    mcm.update_mod(before);
+    CHECK(mcm.on_hud_click("mcm.sl2", "MOUSE1", 0.5f, 0.3f));
+    draw(true);
+    CHECK(choices() == 4);
+    draw();
+    CHECK(choices() == 2);
+    CHECK(mcm.on_hud_click("mcm.hk3", "MOUSE1", 0.5f, 0.3f) && mcm.is_capturing_hotkey());
+    mcm.update_mod(after);
+    draw();
+    CHECK(choices() == 2 && mcm.is_capturing_hotkey());
+    CHECK(mcm.on_key("K"));
+    draw();
+    CHECK(choices() == 4 && mcm.mods()[0].pages[1].controls[3].value == "K");
+
+    // The page is found by its name; a mod seen for the first time comes last; a page that is gone leaves the nearest one
+    giltui::McmMod alone = voices("\"a\"", "");
+    alone.ini_path = after.ini_path;
+    mcm.update_mod(alone);
+    mcm.update_mod(voices("\"a\"", "", "another"));
+    draw();
+    CHECK(mcm.selected_page() == 0 && choices() == 1 && mcm.mods().size() == 2 && mcm.mods()[1].id == "another");
+    mcm.update_mod(after);
+    draw();
+    CHECK(mcm.selected_page() == 1 && choices() == 4);
+    after.pages.pop_back();
+    mcm.update_mod(after);
+    draw();
+    CHECK(mcm.selected_page() == 0 && mcm.mods()[0].pages[0].name == "Other");
+    // The mod sends its current values as defaults: Defaults still goes back to those from the opening, if they are offered
+    {
+        giltui::McmMod first = voices("\"a\",\"b\"", ""), again = voices("\"a\",\"b\",\"c\"", ""), without = voices("\"b\",\"c\"", "");
+        for (giltui::McmMod* m : {&again, &without}) {
+            auto& c = m->pages[0].controls;
+            c[0].default_value = c[0].value = "1";
+            c[1].default_value = c[1].value = "b";
+        }
+        giltui::McmScreen own;
+        own.set_apply_callback([](const giltui::McmApplyEvent&) {});
+        own.open_with_mods({first});
+        own.select_mod_and_page("voices");
+        const auto redraw = [&] { canvas.begin_frame(vp); own.draw(canvas, 0.016f, 0.5f, 0.5f, false); canvas.end_frame(); };
+        const auto control = [&](size_t i) { return own.mods()[0].pages[0].controls[i]; };
+        for (int i = 0; i < 2; ++i) { own.update_mod(again); redraw(); } // twice: after every change
+        CHECK(control(0).value == "1" && control(1).value == "b" && control(1).choices.size() == 3);
+        CHECK(own.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f));
+        CHECK(control(0).value == "0" && control(1).value == "a");
+        own.update_mod(without);
+        redraw();
+        CHECK(control(0).default_value == "0" && control(1).default_value == "b");
+        own.update_mod(again); // the choice is back, and so is the default
+        redraw();
+        CHECK(control(1).value == "b" && control(1).default_value == "a");
+        CHECK(own.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f) && control(1).value == "a");
+        // A setting first seen while the menu is open keeps its first default too
+        giltui::McmMod late = voices("\"a\",\"b\"", "", "late");
+        own.update_mod(late);
+        redraw();
+        late.pages[0].controls[2].default_value = late.pages[0].controls[2].value = "9";
+        own.update_mod(late);
+        redraw();
+        CHECK(own.mods()[1].pages[0].controls[2].value == "9" && own.mods()[1].pages[0].controls[2].default_value == "5");
+        // Settings of the same name in different files have defaults of their own
+        giltui::McmMod files = voices("\"a\"", "", "files");
+        files.pages[0].controls.push_back(files.pages[0].controls[2]);
+        files.pages[0].controls[4].ini_path = L"other.ini";
+        files.pages[0].controls[4].default_value = "7";
+        own.open_with_mods({files});
+        CHECK(control(2).default_value == "5" && control(4).default_value == "7");
+        files.pages[0].controls[4].default_value = "8";
+        own.update_mod(files);
+        redraw();
+        CHECK(control(2).default_value == "5" && control(4).default_value == "7");
+        // Opened again, it starts from what the mod says now
+        own.open_with_mods({again});
+        CHECK(control(1).default_value == "b");
+    }
+    // In the mod list too
+    CHECK(mcm.on_key("ESCAPE") && mcm.selected_mod() == -1);
+    mcm.update_mod(before);
+    draw();
+    CHECK(mcm.selected_mod() == -1 && mcm.mods()[0].pages.size() == 2);
+}
+
+// "reset": what Defaults brings back when "default" is the current value
+void test_mcm_reset_field() {
+    giltui::McmMod m;
+    m.id = "voices";
+    CHECK(giltui::mcm_parse_schema_json(
+        "{\"name\":\"Voices\",\"pages\":[{\"name\":\"Voice\",\"controls\":["
+        "{\"type\":\"slider\",\"section\":\"M\",\"key\":\"vol\",\"min\":0,\"max\":100,\"step\":5,\"default\":\"40\",\"reset\":\"85\"},"
+        "{\"type\":\"slider\",\"section\":\"M\",\"key\":\"pitch\",\"min\":0,\"max\":200,\"step\":5,\"default\":120,\"reset\":100},"
+        "{\"type\":\"choice\",\"section\":\"M\",\"key\":\"voice\",\"choices\":[\"a\",\"b\"],\"default\":\"b\",\"reset\":\"\"},"
+        "{\"type\":\"toggle\",\"section\":\"M\",\"key\":\"plain\",\"default\":\"1\"},"
+        "{\"type\":\"toggle\",\"section\":\"M\",\"key\":\"saved\",\"default\":\"1\",\"reset\":\"0\"}]}]}", "[M]\nsaved = 1\nplain = 0\n", m));
+    MockHostState mock;
+    BLSE_HostAPI host = make_mock_host(mock);
+    giltui::UiCanvas canvas;
+    canvas.attach(&host);
+    giltui::UiViewport vp;
+    vp.update(1920, 1080);
+    giltui::McmScreen mcm;
+    std::string changed;
+    mcm.set_apply_callback([&](const giltui::McmApplyEvent& ev) { changed += ev.control->key + " "; });
+    mcm.open_with_mods({m});
+    mcm.select_mod_and_page("voices");
+    const auto values = [&] {
+        std::string all;
+        for (const auto& c : mcm.mods()[0].pages[0].controls) all += c.value + " ";
+        return all;
+    };
+    CHECK(values() == "40 120 b 0 1 "); // "default", or what is saved: never "reset"
+    mcm.update_mod(m); // sent again: the same
+    canvas.begin_frame(vp);
+    mcm.draw(canvas, 0.016f, 0.5f, 0.5f, false);
+    canvas.end_frame();
+    CHECK(values() == "40 120 b 0 1 ");
+    CHECK(mcm.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f));
+    CHECK(values() == "85 100 b 1 0 " && changed == "vol pitch plain saved ");
+
+    // A "reset" sent while the menu is open counts more than the default from the opening; one left out later stays known
+    const auto send = [&](const char* fields, const char* type = "slider") {
+        giltui::McmMod one;
+        one.id = "one";
+        CHECK(giltui::mcm_parse_schema_json(std::string("{\"name\":\"One\",\"pages\":[{\"name\":\"P\",\"controls\":[{\"type\":\"") + type + "\","
+            "\"section\":\"M\",\"key\":\"vol\",\"choices\":[\"a\",\"b\"],\"min\":0,\"max\":100,\"step\":5," + fields + "}]}]}", "", one));
+        return one;
+    };
+    const auto after = [&](const char* fields, const char* type = "slider") {
+        mcm.update_mod(send(fields, type));
+        canvas.begin_frame(vp);
+        mcm.draw(canvas, 0.016f, 0.5f, 0.5f, false);
+        canvas.end_frame();
+        const auto& c = mcm.mods()[0].pages[0].controls[0];
+        return c.value + "/" + c.default_value;
+    };
+    mcm.open_with_mods({send("\"default\":\"40\"")});
+    CHECK(after("\"default\":\"50\"") == "50/40");
+    CHECK(after("\"default\":\"50\",\"reset\":\"85\"") == "50/85");
+    CHECK(after("\"default\":\"50\",\"reset\":\"70\"") == "50/70");
+    CHECK(after("\"default\":\"60\"") == "60/70");
+    CHECK(after("\"default\":\"60\",\"reset\":\"\"") == "60/");
+    CHECK(after("\"default\":\"65\"") == "65/");
+    // The same for a list, which never offers an empty choice
+    mcm.open_with_mods({send("\"default\":\"a\"", "choice")});
+    mcm.select_mod_and_page("one");
+    CHECK(after("\"default\":\"a\",\"reset\":\"\"", "choice") == "a/");
+    CHECK(after("\"default\":\"b\"", "choice") == "b/");
+    changed.clear();
+    CHECK(mcm.on_hud_click("mcm.def", "MOUSE1", 0.5f, 0.9f) && changed.empty());
+    CHECK(after("\"default\":\"b\",\"reset\":\"a\"", "choice") == "b/a");
+    CHECK(after("\"default\":\"b\"", "choice") == "b/a");
+    // Sent twice before the next draw: what only the first one said counts too
+    mcm.update_mod(send("\"default\":\"b\",\"reset\":\"\"", "choice"));
+    CHECK(after("\"default\":\"b\"", "choice") == "b/");
+    mcm.open_with_mods({m});
+    mcm.update_mod(send("\"default\":\"40\""));
+    CHECK(after("\"default\":\"50\"") == "40/85"); // the first mod in the list is still the other one
+    CHECK(mcm.mods()[1].pages[0].controls[0].value == "50" && mcm.mods()[1].pages[0].controls[0].default_value == "40");
+}
+
 void test_mcm_mod_folders() {
     namespace fs = std::filesystem;
     const fs::path root = "build/mcm_folders";
@@ -6627,6 +6840,8 @@ int main(int argc, char** argv) {
     }
     test_languages();
     test_mcm_mod_folders();
+    test_mcm_update_while_open();
+    test_mcm_reset_field();
     test_head_bob();
     test_click_hold();
     test_theme_and_icons();

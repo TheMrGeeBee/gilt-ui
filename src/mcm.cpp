@@ -1015,6 +1015,8 @@ bool mcm_parse_schema_json(const std::string& json_text, const std::string& ini_
                 c.description = cj.str_or("description");
                 c.default_value = cj.str_or("default", c.kind == McmKind::Toggle ? "1" : (c.kind == McmKind::Color ? "FFFFFF" : "0"));
                 c.value = c.default_value;
+                c.has_reset = cj.get("reset") != nullptr;
+                c.default_value = cj.str_or("reset", c.default_value); // for a page whose "default" is the current value
                 c.min_val = cj.float_or("min", 0.0f);
                 c.max_val = cj.float_or("max", 1.0f);
                 if (c.max_val < c.min_val) std::swap(c.min_val, c.max_val);
@@ -1525,6 +1527,20 @@ static void add_found_languages(const std::wstring& mods_dir, const std::unorder
     FindClose(h);
 }
 
+// The values of a registered mod as they are saved now.
+static void read_saved_values(McmMod& mod) {
+    std::string ini_text;
+    if (mod.ini_path.empty() || !read_text_file(mod.ini_path, ini_text)) return;
+    for (auto& pg : mod.pages) {
+        for (auto& c : pg.controls) {
+            if (c.kind == McmKind::Header || c.kind == McmKind::Action) continue;
+            std::string sv;
+            if (mcm_read_ini_value(ini_text, c.section, c.key, sv)) c.value = sv;
+        }
+    }
+    if (is_python_overrides(mod.ini_path)) mcm_read_python_overrides(mod, ini_text);
+}
+
 std::vector<McmMod> mcm_scan_loader_dir(const std::wstring& loader_dir,
                                         const std::vector<McmMod>* dynamic_mods) {
     std::vector<McmMod> mods;
@@ -1870,18 +1886,7 @@ std::vector<McmMod> mcm_scan_loader_dir(const std::wstring& loader_dir,
         for (const auto& dm : *dynamic_mods) {
             McmMod copy = dm;
             if (copy.ini_path.empty()) copy.ini_path = py_ovr_path;
-            // Refresh live values from its INI on disk
-            std::string ini_text;
-            if (!copy.ini_path.empty() && read_text_file(copy.ini_path, ini_text)) {
-                for (auto& pg : copy.pages) {
-                    for (auto& c : pg.controls) {
-                        if (c.kind == McmKind::Header || c.kind == McmKind::Action) continue;
-                        std::string sv;
-                        if (mcm_read_ini_value(ini_text, c.section, c.key, sv)) c.value = sv;
-                    }
-                }
-                if (copy.ini_path == py_ovr_path) mcm_read_python_overrides(copy, ini_text);
-            }
+            read_saved_values(copy);
             bool replaced = false;
             for (auto& existing : mods) {
                 if (ieq(existing.id, copy.id)) {
@@ -1917,6 +1922,9 @@ void McmScreen::open(const std::wstring& loader_dir, const std::vector<McmMod>* 
 
 void McmScreen::open_with_mods(std::vector<McmMod> mods) {
     mods_ = std::move(mods);
+    updated_mods_.clear();
+    first_defaults_.clear();
+    for (auto& mod : mods_) keep_first_defaults(mod, true);
     open_ = true;
     appear_ = 0.0f;
     selected_mod_ = -1;
@@ -1959,9 +1967,72 @@ bool McmScreen::select_mod_and_page(const char* mod_id, const char* page_name) {
     return false;
 }
 
+void McmScreen::update_mod(McmMod mod) {
+    if (!open_ || mod.id.empty()) return; // closed: opening reads everything anew
+    keep_first_defaults(mod, true); // now: the next one may take its place before it is drawn
+    for (auto& waiting : updated_mods_) {
+        if (ieq(waiting.id, mod.id)) {
+            waiting = std::move(mod);
+            return;
+        }
+    }
+    updated_mods_.push_back(std::move(mod));
+}
+
+// A mod may send its current values as the defaults. The Defaults button goes back to the first ones seen since the
+// menu opened, also when a list did not offer them for a while. A "reset" of the mod's own always counts.
+void McmScreen::keep_first_defaults(McmMod& mod, bool only_remember) {
+    for (auto& page : mod.pages) {
+        for (auto& c : page.controls) {
+            if (c.key.empty() || c.kind == McmKind::Header || c.kind == McmKind::Action) continue;
+            const std::string name = to_lower(mod.id + '\n' + c.section + '\n' + c.key + '\n' + c.ini_file + '\n' + wide_to_utf8(c.ini_path) + '\n') +
+                                     std::to_string(static_cast<int>(c.kind));
+            std::string& first = first_defaults_.emplace(name, c.default_value).first->second;
+            if (c.has_reset) first = c.default_value; // said by the mod: that counts, now and later
+            if (only_remember || c.has_reset) continue;
+            // Empty: Defaults leaves the setting alone, whatever the list offers.
+            const bool offered = first.empty() || c.kind != McmKind::Choice || std::any_of(c.choices.begin(), c.choices.end(),
+                [&](const std::string& choice) { return ieq(choice, first); });
+            if (offered) c.default_value = first;
+        }
+    }
+}
+
+void McmScreen::take_updated_mods() {
+    // Not under a slider being dragged, a key being chosen, or a color being picked: those hold a control of the old pages.
+    if (updated_mods_.empty() || dragging_ctrl_ >= 0 || capturing_ctrl_ >= 0 || pick_ctrl_ >= 0) return;
+    for (auto& mod : updated_mods_) {
+        read_saved_values(mod);
+        keep_first_defaults(mod, false);
+        const auto old = std::find_if(mods_.begin(), mods_.end(), [&](const McmMod& m) { return ieq(m.id, mod.id); });
+        if (old == mods_.end()) {
+            mods_.push_back(std::move(mod)); // at the end: the others keep their places while the menu is open
+            continue;
+        }
+        const bool shown = old - mods_.begin() == selected_mod_;
+        const size_t page = static_cast<size_t>(std::max(0, selected_page_));
+        const std::string page_name = shown && page < old->pages.size() ? old->pages[page].name : std::string();
+        *old = std::move(mod);
+        if (!shown) continue;
+        // The same page, at the same place in it, with the mouse where it was.
+        const auto& pages = old->pages;
+        if (page >= pages.size() || pages[page].name != page_name) {
+            const auto same = std::find_if(pages.begin(), pages.end(), [&](const McmPage& p) { return p.name == page_name; });
+            selected_page_ = same != pages.end() ? static_cast<int>(same - pages.begin())
+                                                 : std::max(0, std::min(selected_page_, static_cast<int>(pages.size()) - 1));
+        }
+        const float scroll = content_scroll_;
+        rebuild_page_layout();
+        content_scroll_ = clampf(scroll, 0.0f, content_max_scroll_);
+        on_hud_hover(std::string(hovered_id_).c_str());
+    }
+    updated_mods_.clear();
+}
+
 void McmScreen::close() {
     close_picker(true);
     open_ = false;
+    updated_mods_.clear();
     dragging_ctrl_ = -1;
     capturing_ctrl_ = -1;
     capture_pulse_ = 0.0f;
@@ -2361,6 +2432,7 @@ void McmScreen::draw(UiCanvas& canvas, float dt, float mouse_x, float mouse_y, b
             dragging_ctrl_ = -1;
         }
     }
+    take_updated_mods();
 
     const MenuFrame mf(last_vp_);
     const float a = smooth01(appear_);
