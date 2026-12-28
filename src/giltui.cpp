@@ -94,6 +94,7 @@ struct GiltUiState {
     bool dialog_mouse = true;     // [Dialogue] mouse: replies can be clicked (cursor mode in conversations)
     bool dialog_stylized_fonts = false; // [Dialogue] stylized_fonts: modernized gothic fonts for special replies & Malkavian
     bool dialog_cursor_on = false;
+    bool cc_cursor_on = false;      // cursor mode held for the creation screens
     bool dialog_live = false;     // dialog_state says a conversation runs
     bool dialog_demo = false;     // giltui_dialog_demo: a sample conversation, for looking at the box
     int dialog_demo_stage = 0;
@@ -1164,7 +1165,7 @@ void sync_console_pause_and_cursor(bool open) {
     } else {
         if (g.console_cursor_on) {
             g.console_cursor_on = false;
-            const bool keep_cursor = g.menu.is_open() || g.barter.is_modal() || g.dialog_cursor_on;
+            const bool keep_cursor = g.menu.is_open() || g.barter.is_modal() || g.dialog_cursor_on || g.cc_cursor_on;
             if (!keep_cursor && BLSE_HOST_HAS(g.host, hud_cursor) && g.host->hud_cursor) {
                 g.host->hud_cursor(g.host->context, 0);
             }
@@ -1382,6 +1383,21 @@ void sync_dialog_cursor(bool want) {
         return;
     }
     if (g.host->hud_cursor(g.host->context, want ? 1 : 0) || !want) g.dialog_cursor_on = want;
+}
+
+// The creation screens hide or move away the game's own panels. When the game window gets the focus back, the
+// engine then finds no panel that needs the mouse, goes back to looking around and centres the mouse at every
+// frame: each click lands in the middle of the screen. BLSE's cursor mode keeps the game from doing that.
+void sync_creation_cursor(bool want) {
+    if (want == g.cc_cursor_on || !g.host || !BLSE_HOST_HAS(g.host, hud_cursor) || !g.host->hud_cursor) return;
+    if (!want && g.console.is_open()) {
+        // The open console keeps the cursor, as in sync_dialog_cursor.
+        g.cc_cursor_on = false;
+        g.console_cursor_on = true;
+        return;
+    }
+    // Turning it on fails while no level runs: the next frame tries again.
+    if (g.host->hud_cursor(g.host->context, want ? 1 : 0) || !want) g.cc_cursor_on = want;
 }
 
 void pick_dialog_reply(int index) {
@@ -2432,6 +2448,7 @@ void cc_enter() {
 
 void cc_leave() {
     g.cc_drawing = false;
+    sync_creation_cursor(false);
     if (g.mcm.is_open()) g.mcm.close();
     g.creation.close_esc_menu();
     cc_focus_name(false);
@@ -2656,6 +2673,7 @@ bool cc_frame(float dt) {
     verify_fonts_once();
     g.menu.force_close_for_game_event();
     sync_dialog_cursor(false);
+    sync_creation_cursor(!g.acc_open);  // the appearance studio is another mod's: it handles the mouse itself
 
     giltui::UiViewport vp = current_viewport();
     if (mode != g.cc_last_mode) {
@@ -5113,6 +5131,7 @@ void BLSE_CALL on_level_shutdown(const char*, const void*, size_t, void*) {
     g.pending_dlg_key = {};
     g.dialog_open = false;
     g.dialog_cursor_on = false; // BLSE ends cursor mode with the level
+    g.cc_cursor_on = false;
     g.dialog_live = false;
     g.dialog_demo = false;
     g.dialog.reset();
