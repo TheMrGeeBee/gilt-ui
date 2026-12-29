@@ -194,6 +194,7 @@ private:
     void activate_tween_dir(int dir);
     int tween_dir_from_cursor(float rx, float ry) const;
     void run_primary_inventory_action();
+    void use_inspected_item();    // the item window's Study / Drink
     void open_inspect_modal_for_selected(bool play_sfx);
     void begin_drop_action();
     void switch_tab(MenuTab next);

@@ -6311,6 +6311,41 @@ void test_nexus_round() {
     CHECK(cat.find_history_by_name("Totally Batshit") == cat.find_history_by_id(1) && cat.find_history_by_name("Batshit") == cat.find_history_by_id(1));
     CHECK(cat.find_history_by_id(0)->description == "You were a gifted collegiate athlete before your Embrace.\nNo stat changes.");
 
+    { // the Unofficial Patch's texts begin with the word that is the heading here
+        giltui::MenuCatalog up;
+        up.init(&host);
+        up.parse_histories("HistoryData\n{\n Text\n {\n  \"Name\" \"Starving Artist\"\n"
+                           "  \"ShortDescription\" \"Advantage: +1 to Perception.\"\n"
+                           "  \"ShortPenaltyDescription\" \"penalty:  Appearance maximum of 4.\"\n }\n}\n"
+                           "HistoryData\n{\n Text\n {\n  \"Name\" \"Other\"\n"
+                           "  \"ShortDescription\" \"Advantages of all kinds: many.\"\n }\n}\n");
+        CHECK(up.histories().size() == 2);
+        CHECK(up.find_history_by_id(0)->advantage == "+1 to Perception.");
+        CHECK(up.find_history_by_id(0)->penalty == "Appearance maximum of 4.");
+        CHECK(up.find_history_by_id(1)->advantage == "Advantages of all kinds: many." && up.find_history_by_id(1)->penalty.empty());
+        giltui::CreationUI cui;
+        giltui::CreationView cv;
+        cv.mode = giltui::CreationView::Mode::Sheet;
+        cv.clan = "Toreador";
+        cv.clans = {"Toreador"};
+        cv.gender = "Female";
+        cv.genders = {"Male", "Female"};
+        cv.history = "Starving Artist";
+        cv.histories = {"None", "Starving Artist"};
+        cv.catalog = &up;
+        canvas.begin_frame(vp);
+        cui.draw(canvas, cv, 0.05f);
+        canvas.end_frame();
+        cui.set_step(giltui::CreationUI::kBegin);
+        for (int i = 0; i < 15; ++i) {
+            canvas.begin_frame(vp);
+            cui.draw(canvas, cv, 0.05f);
+            canvas.end_frame();
+        }
+        CHECK(mock.elements.count("cc.b.ha") == 1 && mock.elements["cc.b.ha"].text == "+1 to Perception.");
+        CHECK(mock.elements.count("cc.b.hp") == 1 && mock.elements["cc.b.hp"].text == "\xE2\x88\x92 Appearance maximum of 4.");
+    }
+
     // CreationUI: Identity step clearly marks chosen history and renders Advantage + Penalty cards
     {
         giltui::CreationUI cui;
@@ -6627,6 +6662,47 @@ void test_nexus_round() {
             }
         }
         CHECK(ops.size() >= 2 && ops.back().first == giltui::MenuOp::StudyBook && ops.back().second == "item_p_research_lg_firearms");
+
+        // A click on a book or the Chalice in the list opens its window; only Study / Drink there uses it.
+        auto frame = [&] {
+            canvas.begin_frame(vp);
+            suite.update_and_draw(canvas, 0.05f);
+            canvas.end_frame();
+        };
+        auto click_item = [&](const char* name) {
+            for (int i = 0; i < suite.filtered_item_count(); ++i) {
+                suite.set_selected_row(i);
+                frame();
+                if (!mock.elements.count("ms.ins.nm") || giltui::lang::upper(mock.elements["ms.ins.nm"].text).find(name) == std::string::npos) continue;
+                suite.on_hud_click(("ms.row." + std::to_string(i)).c_str(), "MOUSE1", 0.1f, 0.3f);
+                frame();
+                return true;
+            }
+            return false;
+        };
+        ops.clear();
+        CHECK(click_item("GUNFIGHTING"));
+        CHECK(ops.empty() && suite.is_inspect_modal_open() && mock.elements.count("ms.mod.use") == 1);
+        suite.on_hud_click("ms.mod.cl", "MOUSE1", 0.5f, 0.8f);
+        CHECK(ops.empty() && !suite.is_inspect_modal_open());
+        CHECK(click_item("GUNFIGHTING"));
+        suite.on_hud_click("ms.mod.use", "MOUSE1", 0.5f, 0.8f);
+        CHECK(!suite.is_inspect_modal_open());
+        CHECK(ops.size() == 1 && ops.back().first == giltui::MenuOp::StudyBook && ops.back().second == "item_p_research_lg_firearms");
+        ops.clear();
+        CHECK(click_item("CHALICE"));
+        CHECK(ops.empty() && suite.is_inspect_modal_open());
+        suite.on_key_down("e", "menu");
+        CHECK(ops.size() == 1 && ops.back().first == giltui::MenuOp::UseChalice);
+        CHECK(click_item("CHALICE"));
+        suite.on_key_down("enter", "menu"); // a controller's A
+        CHECK(ops.size() == 2 && !suite.is_inspect_modal_open());
+        ops.clear();
+        CHECK(click_item("CLIPBOARD")); // a paper: nothing to use up
+        CHECK(suite.is_inspect_modal_open() && mock.elements.count("ms.mod.use") == 0);
+        suite.on_key_down("e", "menu");
+        CHECK(ops.empty() && suite.is_inspect_modal_open());
+        suite.on_key_down("ESCAPE", "menu");
 
         // Character tab displays chosen History row & Advantage/Penalty detail on click
         suite.set_open_for_preview(giltui::MenuTab::Character);
