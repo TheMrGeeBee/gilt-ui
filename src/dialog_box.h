@@ -64,6 +64,8 @@ public:
     // the NPC is speaking (no replies shown), or -1 when it is not one of the box's.
     static constexpr int kSkip = 100;
     int on_hud_click(const char* id) const;
+    // What a click on `pick` (from on_hud_click) is about: the NPC's line and the reply. Empty if it cannot be picked now.
+    std::string pick_key(int pick) const;
     void on_hud_hover(const char* id);
     // Keyboard / controller input while conversation is active: returns reply index (0-3), kSkip, or -1.
     int on_key(const char* key);

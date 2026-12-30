@@ -5,8 +5,8 @@
 
 namespace giltui {
 
-// A click in the Esc menu acts when the mouse button is released, as in the game's own menu. If "Continue" closed
-// the menu while the button is still down, the game would take that button for an attack.
+// A click in the Esc menu or on a dialogue reply acts when the mouse button is released, as in the game's own menu. If
+// "Continue" or the last reply gave the game back while the button is still down, the game would take it for an attack.
 class ClickHold {
 public:
     static constexpr int kUpFrames = 2; // the game gets a frame of its own to see the release
@@ -14,7 +14,7 @@ public:
     bool held() const { return held_; }
     void cancel() { held_ = false; }
 
-    // The mouse button went down on a menu button. A later click replaces an earlier one.
+    // The mouse button went down on a button (`path` tells later if it is still the same one). A later click replaces an earlier one.
     void click(int index, std::string path) {
         held_ = true;
         index_ = index;

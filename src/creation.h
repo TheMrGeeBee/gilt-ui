@@ -56,6 +56,9 @@ struct CreationView {
     std::map<std::string, int> bonus;      // stat -> how many of those are not bought (a history's +1; may be negative)
     std::map<std::string, int> limits;     // stat -> the most it can be raised to (a history may lower it); not listed: 5
     bool values_known = false;
+    struct Generation { int number = 0; std::string label, text; };  // 7, "7th", what it means
+    std::vector<Generation> generations;   // the Generation mod's choices (empty without it, and for hunters)
+    int generation = 0;                    // the one chosen
     const MenuCatalog* catalog = nullptr;  // what the feats are made of
     bool have_acc = false;                 // Advanced Character Creation is loaded
     bool acc_open = false;                 // ... and its studio is open (GiltUI shows only its header)
@@ -65,11 +68,11 @@ struct CreationView {
 
 // What the player asked for; giltui.cpp carries it out through the game's panels.
 struct CreationAction {
-    enum class Kind { None, Answer, Clan, Gender, History, Dot, Info, AutoSpend, Reset, Accept, Cancel, SkipIntro, Step,
+    enum class Kind { None, Answer, Clan, Gender, History, Generation, Dot, Info, AutoSpend, Reset, Accept, Cancel, SkipIntro, Step,
                       Appearance, Denied, OpenMcm, MainMenu, Quit };
     Kind kind = Kind::None;
     std::string arg;
-    int value = 0;  // Dot: the value to go to (the current value itself takes one point back)
+    int value = 0;  // Generation: its number. Dot: the value to go to (the current value itself takes one point back)
 };
 
 class CreationUI {
@@ -162,6 +165,8 @@ private:
 int creation_pool_from_heading(const std::string& text);
 // "1. Answer a series of..." -> "Answer a series of..."; "<<< SPOILERS >>>" and a closing "?" removed.
 std::string creation_clean_answer(const std::string& text);
+// What GiltUI's Python helper says about the Generation mod: the chosen number, then "number|label|text" lines.
+void creation_read_generations(const std::string& told, CreationView& v);
 // A feat's value from the trait values (missing traits count 0).
 int creation_feat_value(const FeatRule& rule, const std::map<std::string, int>& values); // no armour yet
 

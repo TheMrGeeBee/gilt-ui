@@ -1905,6 +1905,10 @@ void test_dialog_box_and_dump_previews() {
     CHECK(canvas.last_frame_updates() == 0); // settled
     CHECK(box.on_hud_click("dlg.r1") == 1 && box.on_hud_click("dlg.box") == -1 && box.on_hud_click("dlg.skip") == -1 &&
           box.on_hud_click("ms.act.1") == -1);
+    // A click acts when the button is released: only if the same reply is still there.
+    const std::string clicked = box.pick_key(1);
+    CHECK(!clicked.empty() && clicked != box.pick_key(0) && box.pick_key(4).empty() && box.pick_key(-1).empty());
+    CHECK(box.pick_key(giltui::DialogPanel::kSkip).empty());
     box.on_hud_hover("dlg.r1");
     CHECK(box.hovered() == 1);
     frames(v, 2);
@@ -1924,6 +1928,7 @@ void test_dialog_box_and_dump_previews() {
           box.on_hud_click("dlg.box") == giltui::DialogPanel::kSkip &&
           box.on_hud_click("") == giltui::DialogPanel::kSkip &&
           box.on_hud_click("dlg.r1") == -1);
+    CHECK(box.pick_key(1).empty() && !box.pick_key(giltui::DialogPanel::kSkip).empty());
     CHECK(mock.elements.count("dlg.r1.t") == 1 && mock.elements.count("dlg.r0.t") == 0);
     dump_elements_json(mock, "build/preview_dialog_pick.json");
 
@@ -6225,6 +6230,46 @@ void test_values_of_other_mods() {
         g_finance_bonus = 0;
     }
 
+    // Nine points and a bonus: the tenth dot is not one of the points' gold ones, and the rank says so
+    {
+        constexpr int kFinance = 9;
+        g_finance_bonus = 1;
+        const auto points = snap.abilities[kFinance];
+        for (int have : {9, 7, 5}) {
+            snap.abilities[kFinance] = static_cast<std::remove_reference_t<decltype(snap.abilities[0])>>(have);
+            MockHostState shown;
+            BLSE_HostAPI shown_host = make_mock_host(shown);
+            shown_host.player_trait = mock_player_trait;
+            giltui::UiCanvas page_canvas;
+            page_canvas.attach(&shown_host);
+            auto suite_p = std::make_unique<giltui::MenuSuite>();
+            suite_p->init(&shown_host, [](const giltui::MenuRequestMsg&) {}, nullptr);
+            suite_p->apply_snapshot(snap);
+            suite_p->set_open_for_preview(giltui::MenuTab::Upgrades);
+            auto draw = [&] {
+                page_canvas.begin_frame(vp);
+                suite_p->update_and_draw(page_canvas, 0.016f);
+                page_canvas.end_frame();
+            };
+            draw();
+            std::string row;
+            for (const auto& kv : shown.elements)
+                if (kv.first.size() > 3 && kv.first.compare(kv.first.size() - 3, 3, ".pr") == 0) row = kv.first.substr(0, kv.first.size() - 3);
+            CHECK(!row.empty() && shown.elements.count(row + ".pb") == 0);
+            const auto dots = [&](const char* tail) {
+                return shown.elements.count(row + tail) ? static_cast<int>(std::lround(shown.elements[row + tail].w / shown.elements[row + ".pe"].w * 5.0f)) : 0;
+            };
+            CHECK(dots(".po") == have - 5 && dots(".pr") == 1 && dots(".pq") == 0);
+            if (row.empty()) continue;
+            suite_p->on_hud_hover((row.substr(0, row.rfind('p')) + row.substr(row.rfind('p') + 1)).c_str());
+            draw();
+            const std::string rank = shown.elements["ms.up.ic"].text;
+            CHECK((rank.find("1 bonus") != std::string::npos) == (have == 9));
+        }
+        snap.abilities[kFinance] = points;
+        g_finance_bonus = 0;
+    }
+
     // One process: each purchase is answered by a snapshot before the next one is sent
     {
         auto live_p = std::make_unique<giltui::MenuSnapshot>(snap);
@@ -6363,6 +6408,36 @@ void test_nexus_round() {
         cui.draw(canvas, cv, 0.05f);
         canvas.end_frame();
         cui.set_step(giltui::CreationUI::kIdentity);
+        // The Generation mod's row: what the mod says, a click or G chooses, and nothing without the mod
+        using GenKind = giltui::CreationAction::Kind;
+        cv.histories = {"None", "All-Star Athlete", "Totally Batshit", "Teamster", "Slut", "Faelike", "Ex-SWAT", "Rehab Counselor",
+                        "Starving Artist", "Uncanny Awareness", "Decadent Enchantress", "Rapacious Bloodlust", "Twenty-Something"};
+        giltui::creation_read_generations("4\n10|10th|10th generation: traits up to 5, normal experience costs, blood pool 15\n"
+                                          "7|7th|7th generation: traits up to 6, experience costs x1.25, blood pool 20\nbroken\n"
+                                          "4|4th|4th generation: traits up to 9, experience costs x2, blood pool 50", cv);
+        CHECK(cv.generation == 4 && cv.generations.size() == 3 && cv.generations[1].number == 7 && cv.generations[2].label == "4th");
+        const auto draw_some = [&] {
+            for (int i = 0; i < 15; ++i) {
+                canvas.begin_frame(vp);
+                cui.draw(canvas, cv, 0.05f);
+                canvas.end_frame();
+            }
+        };
+        draw_some();
+        check_all_elements_in_bounds(mock, "creation with generations");
+        dump_elements_json(mock, "build/preview_creation_generation.json");
+        CHECK(mock.elements["cc.n2.t"].text == "4TH" && mock.elements["cc.i.nt"].text == cv.generations[2].text);
+        CHECK(mock.elements["cc.i.pc"].y + mock.elements["cc.i.pc"].h < mock.elements["cc.next"].y);
+        CHECK(cui.on_hud_click("cc.n1").kind == GenKind::Generation && cui.on_hud_click("cc.n1").value == 7);
+        CHECK(cui.on_key("g").value == 10 && cui.on_key("r").kind == GenKind::Generation); // from the last one to the first
+        cui.on_hud_hover("cc.n1");
+        draw_some();
+        CHECK(mock.elements["cc.i.nt"].text == cv.generations[1].text);
+        cui.on_hud_hover("");
+        giltui::creation_read_generations("", cv);
+        CHECK(cv.generations.empty());
+        draw_some();
+        CHECK(mock.elements.count("cc.i.nw") == 0 && mock.elements.count("cc.n0") == 0 && cui.on_key("g").kind == GenKind::None);
         for (int i = 0; i < 15; ++i) {
             canvas.begin_frame(vp);
             cui.draw(canvas, cv, 0.05f);

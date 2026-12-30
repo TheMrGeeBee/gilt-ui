@@ -138,6 +138,9 @@ struct GiltUiState {
     bool note_open = false;
     bool note_esc_blocked = false;
     bool inv_cap_applied = false;
+    bool cc_gen_ready = false;   // ... and the one for the Generation mod
+    int cc_gen_pick = 0;         // a generation clicked, told to the mod at the next frame
+    std::string cc_gen_told;     // what it said last (creation_read_generations)
     bool cc_poll_ready = false;  // the creation screens' Python helper is defined (lost with the engine's restart)
     std::unique_ptr<BLSE_BarterState> barter_buf = std::make_unique<BLSE_BarterState>();
     std::unique_ptr<giltui::MenuSnapshot> snap_buf = std::make_unique<giltui::MenuSnapshot>();
@@ -151,6 +154,7 @@ struct GiltUiState {
     bool menu_backdrop_transparent = false;
     bool transition_defer_on = false;
     giltui::ClickHold menu_click;   // a click in the Esc menu, until the mouse button is released
+    giltui::ClickHold dialog_click; // a click on a dialogue reply, or one that skips the NPC's line
     bool awaiting_main_menu = false;
     bool front_drawing = false;   // a front-end screen is up and GiltUI draws it (game frames keep off the canvas)
     bool front_was_loading = false;
@@ -1422,6 +1426,22 @@ void pick_dialog_reply(int index) {
     if (g.host && BLSE_HOST_HAS(g.host, dialog_pick) && g.host->dialog_pick) g.host->dialog_pick(g.host->context, index);
 }
 
+bool primary_mouse_down() {
+    return (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
+}
+
+// The clicked reply, once the mouse button is up. Runs after the box was drawn; a click on a line that is gone does nothing.
+void run_dialog_click(const giltui::DialogView& v) {
+    if (!g.dialog_click.held()) return;
+    const int pick = g.dialog_click.index();
+    if (!v.active || g.menu.is_open() || g.console.is_open() || g.layout_editor.is_open() || g.barter.is_modal() ||
+        g.dialog.pick_key(pick) != g.dialog_click.path()) {
+        g.dialog_click.cancel();
+        return;
+    }
+    if (g.dialog_click.frame(primary_mouse_down())) pick_dialog_reply(pick == giltui::DialogPanel::kSkip ? -2 : pick);
+}
+
 void refresh_open_menus_from_host() {
     if (!g.host || !BLSE_HOST_HAS(g.host, open_menus) || !g.host->open_menus) return;
     if (!g.bridge.is_screen_active()) return;
@@ -2145,8 +2165,7 @@ void run_menu_click() {
     if (v.dialog_over || g.console.is_open() || g.mcm.is_open() || g.layout_editor.is_open()) return drop_menu_click("a window is open over the menu");
     if (index < 0 || index >= static_cast<int>(v.buttons.size()) || v.buttons[static_cast<size_t>(index)].path != g.menu_click.path())
         return drop_menu_click("the menu's buttons changed");
-    const int primary_vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
-    if (g.menu_click.frame((GetAsyncKeyState(primary_vk) & 0x8000) != 0)) press_front_button(index);
+    if (g.menu_click.frame(primary_mouse_down())) press_front_button(index);
 }
 
 // ---- Character creation (creation.h)
@@ -2215,6 +2234,35 @@ std::string cc_poll_world() {
     size_t n = 0;
     if (!g.host->python_eval(g.host->context, "_giltui_cc_poll()", buf, sizeof(buf), &n)) {
         ready = false;  // defined again at the next poll
+        return "";
+    }
+    return buf;
+}
+
+// The Generation mod's choices, read from its script; `pick` > 0 chooses one first, as a click in the mod's own list
+// does (that list is on the game's sheet, which GiltUI hides). Empty without the mod, and for hunters. Its script is
+// reached through GenerationRoom, the function it leaves in __main__ for the game's conversations.
+std::string cc_generation(int pick) {
+    if (!BLSE_HOST_HAS(g.host, python_eval) || !g.host->python_exec || !g.host->python_eval) return "";
+    if (!g.cc_gen_ready) {
+        g.cc_gen_ready = g.host->python_exec(g.host->context,
+            "def _giltui_generation(pick):\n"
+            "    try:\n"
+            "        m = GenerationRoom.func_globals\n"
+            "        if not m['in_chargen'] or not m['_sheet']['active']: return ''\n"
+            "        if pick in m['SHEET_GENS']: m['_choose'](pick)\n"
+            "        out = [str(m['_shown_gen']())]\n"
+            "        for n in m['SHEET_GENS']:\n"
+            "            out.append('%d|%s|%s' % (n, m['ORDINAL'][n], m['_item_text'](n)))\n"
+            "        return '\\n'.join(out)\n"
+            "    except:\n"
+            "        return ''\n") == 1;
+        if (!g.cc_gen_ready) return "";
+    }
+    char buf[2048] = {};
+    size_t n = 0;
+    if (!g.host->python_eval(g.host->context, ("_giltui_generation(" + std::to_string(pick) + ")").c_str(), buf, sizeof(buf), &n)) {
+        g.cc_gen_ready = false;
         return "";
     }
     return buf;
@@ -2554,6 +2602,8 @@ void cc_leave() {
     g.cc_skipped.clear();
     g.cc_info_sent.clear();
     g.cc_sheet_refresh = -1.0f;
+    g.cc_gen_pick = 0;
+    g.cc_gen_told.clear();
     g.cc_view = giltui::CreationView{};
     g.canvas.clear_all();
     cc_tell_acc("off");
@@ -2644,6 +2694,7 @@ void cc_execute(const giltui::CreationAction& a) {
             g.cc_refresh = 0.0f;
             break;
         }
+        case K::Generation: g.cc_gen_pick = a.value; break;
         case K::Dot: {
             // The game's dot ("v <n> <stat>") buys or sells one point per press, and reads the trait
             // selected last ("s <stat>"; the game crashes when none is), so: select, then press once per
@@ -2813,7 +2864,13 @@ bool cc_frame(float dt) {
         if (g.cc_poll_timer <= 0.0f) {
             g.cc_poll_timer = 0.5f;
             cc_request_values();
+            if (g.cc_gen_pick == 0) g.cc_gen_told = cc_generation(0);
         }
+        if (g.cc_gen_pick != 0) {
+            g.cc_gen_told = cc_generation(g.cc_gen_pick);
+            g.cc_gen_pick = 0;
+        }
+        giltui::creation_read_generations(g.cc_gen_told, g.cc_view);
         g.cc_view.values = g.cc_values;
         g.cc_view.bonus = g.cc_bonus;
         g.cc_view.limits = g.cc_limits;
@@ -3691,6 +3748,7 @@ void BLSE_CALL on_ui_frame(const char*, const void* payload, size_t size, void*)
         return;
     }
     g.front_drawing = true;
+    g.dialog_click.cancel();
     g.front_view = v;
     g.menu.force_close_for_game_event();
     sync_dialog_cursor(false);
@@ -4079,7 +4137,7 @@ void BLSE_CALL on_hud_click(const char*, const void* payload, size_t size, void*
     if (!g.menu.is_open()) {
         // The dialogue box: a reply (0-3), or a click anywhere while the NPC is speaking (-2 skips the line).
         const int pick = g.dialog.on_hud_click(id);
-        if (pick >= 0 && _stricmp(btn, "MOUSE1") == 0) pick_dialog_reply(pick == giltui::DialogPanel::kSkip ? -2 : pick);
+        if (pick >= 0 && _stricmp(btn, "MOUSE1") == 0) g.dialog_click.click(pick, g.dialog.pick_key(pick));
         return;
     }
     giltui::parse_nul_field(payload, size, 2, xs, sizeof(xs));
@@ -4480,10 +4538,12 @@ void screen_frame(float dt) {
             g.transition.update_and_draw(g.canvas, dt);
             g.canvas.end_frame();
             sync_dialog_cursor(dview.active && g.dialog.wants_cursor());
+            run_dialog_click(dview);
             return;
         }
         dispatch_pad_game_screen(dt);
         sync_dialog_cursor(false);
+        g.dialog_click.cancel();
         if (g.transition.active()) {
             g.canvas.begin_frame(vp);
             g.transition.update_and_draw(g.canvas, dt);
@@ -4871,6 +4931,7 @@ void screen_frame(float dt) {
     g.transition.update_and_draw(g.canvas, dt);
     g.canvas.end_frame();
     sync_dialog_cursor(!g.menu.is_open() && dview.active && g.dialog.wants_cursor());
+    run_dialog_click(dview);
 
     if (g.menu.is_open() && g.canvas.active_element_count() > 400 && !g.logged_budget_warn && g.host && g.host->log) {
         g.logged_budget_warn = true;
@@ -5250,6 +5311,7 @@ void BLSE_CALL on_level_init(const char*, const void* payload, size_t size, void
 // `_restart`: the game's Python starts empty again.
 void BLSE_CALL on_engine_restart(const char*, const void*, size_t, void*) {
     g.cc_poll_ready = false;
+    g.cc_gen_ready = false;
     g.applied_disc_list_hidden = false;
     g.pad.release_all_gameplay(g.host);
     g_sign_start_tried = false; // vampire.dll is new
@@ -5277,6 +5339,7 @@ void BLSE_CALL on_level_shutdown(const char*, const void*, size_t, void*) {
     g.cc_cursor_on = false;
     g.dialog_live = false;
     g.dialog_demo = false;
+    g.dialog_click.cancel();
     g.dialog.reset();
     g.vanilla_char_handoff = false;
     g.open_game_menus.clear();
