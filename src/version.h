@@ -3,9 +3,9 @@
 
 #define GILTUI_VER_MAJOR 1
 #define GILTUI_VER_MINOR 4
-#define GILTUI_VER_PATCH 1
+#define GILTUI_VER_PATCH 2
 
-#define GILTUI_VERSION_STR "1.4.1"
+#define GILTUI_VERSION_STR "1.4.2"
 #define GILTUI_NAME "giltui"
 #define GILTUI_AUTHOR "bbnng"
 #define GILTUI_DESCRIPTION "Real-time anti-aliased UI overhaul and expansion for VTMB"
