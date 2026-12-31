@@ -255,8 +255,9 @@ void draw_chrome(UiCanvas& canvas, const char* id, const chrome::AtlasUv& uv,
 namespace {
 // Points beyond the strip (mods allow more than five): gold ones laid over the first pips again.
 void draw_pips_over(UiCanvas& canvas, const char* prefix, float x, float y, float total_w, float pip_h,
-                    int owned, int staged, int max_pips, float alpha, int z) {
-    const int n = std::clamp(owned, 0, max_pips), all = std::clamp(n + std::max(0, staged), 0, max_pips);
+                    int owned, int staged, int bonus, int max_pips, float alpha, int z) {
+    const int n = std::clamp(owned, 0, max_pips), bought = std::clamp(n + std::max(0, staged), 0, max_pips);
+    const int all = std::clamp(bought + std::max(0, bonus), 0, max_pips);
     char id[48];
     auto part = [&](const char* tail, const chrome::AtlasUv& uv, int from, int to) {
         if (to <= from) return;
@@ -266,7 +267,8 @@ void draw_pips_over(UiCanvas& canvas, const char* prefix, float x, float y, floa
                       0.0f, false, uv.u0 + (uv.u1 - uv.u0) * f0, uv.v0, uv.u0 + (uv.u1 - uv.u0) * f1, uv.v1);
     };
     part("po", chrome::k_pip_over, 0, n);
-    part("pq", chrome::k_pip_over_pending, n, all);
+    part("pq", chrome::k_pip_over_pending, n, bought);
+    part("pr", chrome::k_pip_pending, bought, all); // darker than the points: 9 and a bonus do not look like 10 points
 }
 } // namespace
 
@@ -287,7 +289,7 @@ void draw_pips(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float 
         canvas.sprite(id, chrome::kAtlasPath, x, y, total_w * frac, pip_h,
                       mul_alpha(0xFFFFFFFFu, alpha), z + 1, 0.0f, false, uv.u0, uv.v0, u1, uv.v1);
     }
-    if (value > max_pips) draw_pips_over(canvas, prefix, x, y, total_w, pip_h, value - max_pips, 0, max_pips, alpha, z + 3);
+    if (value > max_pips) draw_pips_over(canvas, prefix, x, y, total_w, pip_h, value - max_pips, 0, 0, max_pips, alpha, z + 3);
 }
 
 void draw_pips_staged(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float x, float y, float pip_h_ref,
@@ -329,8 +331,10 @@ void draw_pips_staged(UiCanvas& canvas, const MenuFrame& mf, const char* prefix,
     }
     const int points = base_val + std::max(0, staged_val);
     const int over_staged = std::max(0, points - max_pips) - std::max(0, base_val - max_pips);
+    const int over_points = std::max(0, points - max_pips);
     const int over_all = std::max(0, points + std::max(0, bonus_val) - max_pips);
-    if (over_all > 0) draw_pips_over(canvas, prefix, x, y, total_w, pip_h, over_all - over_staged, over_staged, max_pips, alpha, z + 3);
+    if (over_all > 0)
+        draw_pips_over(canvas, prefix, x, y, total_w, pip_h, over_points - over_staged, over_staged, over_all - over_points, max_pips, alpha, z + 3);
 }
 
 void draw_flat_rail(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float x0, float x1, float cy,

@@ -495,6 +495,7 @@ Interface
 	"Step"  "Schritt"
 	"History"  "Vorgeschichte"
 	"Gender"  "Geschlecht"
+	"Generation"  "Generation"
 	"Spend"  "Verteilen"
 	"Column"  "Spalte"
 	"Clan Disciplines"  "Klandisziplinen"

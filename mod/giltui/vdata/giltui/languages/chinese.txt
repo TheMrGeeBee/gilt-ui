@@ -495,6 +495,7 @@ Interface
 	"Step"  "步骤"
 	"History"  "背景"
 	"Gender"  "性别"
+	"Generation"  "世代"
 	"Spend"  "分配"
 	"Column"  "栏"
 	"Clan Disciplines"  "氏族异能"

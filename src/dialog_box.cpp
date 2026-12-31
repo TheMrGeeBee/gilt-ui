@@ -207,6 +207,13 @@ int DialogPanel::on_hud_click(const char* id) const {
     return -1;
 }
 
+std::string DialogPanel::pick_key(int pick) const {
+    if (!was_active_) return {};
+    if (pick == kSkip) return mode_ != Mode::Replies ? "skip\n" + npc_text_ : std::string();
+    if (mode_ != Mode::Replies || pick < 0 || pick >= shown_count_) return {};
+    return "reply\n" + npc_text_ + "\n" + shown_[pick];
+}
+
 void DialogPanel::on_hud_hover(const char* id) {
     hovered_ = -1;
     if (id && std::strncmp(id, "dlg.r", 5) == 0 && id[5] >= '0' && id[5] <= '3' && id[6] == '\0') {

@@ -510,6 +510,12 @@ int MenuSuite::tween_dir_from_cursor(float rx, float ry) const {
 }
 
 // Studied or drunk, and gone or spent: a click in the list opens its window first.
+// "MAXED (9/9)" and what effects add to it: the dots show that too.
+static std::string with_bonus_note(const char* rank, int bonus) {
+    if (bonus <= 0) return rank;
+    return lang::tr(std::string(rank)) + "  \xC2\xB7  +" + lang::tr(std::to_string(bonus) + " bonus");
+}
+
 static bool used_up_at_once(const ItemCatalogMeta& meta) { return meta.is_skill_book || meta.is_chalice; }
 
 void MenuSuite::open_inspect_modal_for_selected(bool play_sfx) {
@@ -2987,7 +2993,9 @@ void MenuSuite::draw_character_tab(UiCanvas& canvas, float alpha, float y_off) {
         else if (cur_val >= cur_max) std::snprintf(cbuf, sizeof(cbuf), "MAXED  (%d / %d)", cur_val, cur_max);
         else std::snprintf(cbuf, sizeof(cbuf), "RAISE TO %d:  %d XP", cur_val + 1, next_cost);
         uint32_t cost_col = (cur_val >= cur_max) ? theme::kGiltCaption : (snap_.xp >= next_cost ? theme::kGilt : kReadableMuted);
-        canvas.text("ms.ch.dtc", cbuf, mf.x(1366.0f), mf.y(758.0f) + y_off,
+        std::string rank_text = cbuf;
+        if (cur_max > 0 && cur_val >= cur_max) rank_text = with_bonus_note(cbuf, rules_.bonus(char_hover_kind_, cur_idx));
+        canvas.text("ms.ch.dtc", rank_text.c_str(), mf.x(1366.0f), mf.y(758.0f) + y_off,
                     mul_alpha(cost_col, alpha), mf.font(16.0f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
 
         std::string help = catalog_.stat_help_text(cur_def->internal_name);
@@ -3994,7 +4002,9 @@ void MenuSuite::draw_upgrades_tab(UiCanvas& canvas, float alpha, float y_off) {
     else if (icur >= imax) std::snprintf(irank, sizeof(irank), "MAXED (%d/%d)", icur, imax);
     else if (istg > 0) std::snprintf(irank, sizeof(irank), "%d\xE2\x86\x92%d  \xC2\xB7  NEXT %d XP", ibase, icur, icost);
     else std::snprintf(irank, sizeof(irank), "NEXT RANK: %d XP", icost);
-    canvas.text("ms.up.ic", irank, mf.x(1764.0f), mf.y(322.0f) + y_off,
+    std::string irank_text = irank;
+    if (imax > 0 && icur >= imax) irank_text = with_bonus_note(irank, rules_.bonus(upg_hover_kind_, upg_hover_idx_));
+    canvas.text("ms.up.ic", irank_text.c_str(), mf.x(1764.0f), mf.y(322.0f) + y_off,
                 mul_alpha((imax > 0 && icur < imax && rem_xp >= icost) ? theme::kGilt : theme::kGiltCaption, alpha),
                 mf.font(14.5f), font_text_.c_str(), 700, 0, 2, 1, Z + 5);
 

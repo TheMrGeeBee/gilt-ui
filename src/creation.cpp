@@ -1011,6 +1011,19 @@ void CreationUI::draw_clan(UiCanvas& canvas, const CreationView& v, float a) {
 
 // ---- Identity
 
+void creation_read_generations(const std::string& told, CreationView& v) {
+    v.generations.clear();
+    v.generation = std::atoi(told.c_str());
+    for (size_t at = told.find('\n'); at != std::string::npos;) {
+        const size_t end = told.find('\n', at + 1);
+        const std::string row = told.substr(at + 1, end == std::string::npos ? end : end - at - 1);
+        const size_t p = row.find('|'), q = p == std::string::npos ? p : row.find('|', p + 1);
+        if (q != std::string::npos && std::atoi(row.c_str()) > 0)
+            v.generations.push_back({std::atoi(row.c_str()), row.substr(p + 1, q - p - 1), row.substr(q + 1)});
+        at = end;
+    }
+}
+
 void CreationUI::draw_identity(UiCanvas& canvas, const CreationView& v, float a) {
     const MenuFrame mf(canvas.viewport());
     char id[48];
@@ -1071,12 +1084,46 @@ void CreationUI::draw_identity(UiCanvas& canvas, const CreationView& v, float a)
     }
     canvas.box("cc.i.hr", mf.x(kInL), mf.y(300.0f), mf.dw(kInR - kInL), mf.dh(1.0f), mul_alpha(kHair, a), 0, kZ + 3);
 
+    // The Generation mod's choice, in a row of its own: what is below moves down and closes up.
+    const float gen_h = v.generations.empty() ? 0.0f : 92.0f;
+    if (gen_h > 0.0f) {
+        const float n = static_cast<float>(v.generations.size());
+        const CreationView::Generation* told = nullptr; // the one pointed at, else the chosen one
+        const float well_w = kInR - kInL, seg = (well_w - 8.0f) / n;
+        canvas.box("cc.i.nw", mf.x(kInL), mf.y(336.0f), mf.dw(well_w), mf.dh(42.0f), mul_alpha(0x080506F0u, a), mul_alpha(0xC9A35C30u, a), kZ + 2,
+                   mf.dh(3.0f));
+        for (size_t i = 0; i < v.generations.size(); ++i) {
+            const auto& gen = v.generations[i];
+            const bool sel = gen.number == v.generation;
+            std::snprintf(id, sizeof(id), "cc.n%d", static_cast<int>(i));
+            const std::string hid = id;
+            add_hit(hid, {CreationAction::Kind::Generation, "", gen.number});
+            const float h = hot(hid);
+            if (hovered_ == hid || (sel && !told)) told = &gen;
+            const float gx = kInL + 4.0f + seg * static_cast<float>(i);
+            canvas.box(id, mf.x(gx), mf.y(340.0f), mf.dw(seg - 2.0f), mf.dh(34.0f), sel ? mul_alpha(0x3A1C1ED8u, a) : mul_alpha(0xC9A35C14u, a * h),
+                       sel ? mul_alpha(kGiltHi, a) : mul_alpha(lerp_color(0xC9A35C00u, 0xC9A35C48u, h), a), kZ + 3, mf.dh(2.0f));
+            canvas.clickable(id, true);
+            std::snprintf(id, sizeof(id), "cc.n%d.t", static_cast<int>(i));
+            canvas.text(id, shout(gen.label).c_str(), mf.x(gx + seg * 0.5f), mf.y(357.0f), mul_alpha(sel ? kBone : lerp_color(kDim, kBone, h), a),
+                        mf.font(14.0f), caps_face_, 700, 0, 1, 1, kZ + 5);
+        }
+        canvas.text("cc.i.nk2", "GENERATION", mf.x(kInL), mf.y(320.0f), mul_alpha(kCaption, a), mf.font(13.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
+        const float cap_w = text_w_ref(canvas, mf, "GENERATION", mf.font(13.0f), caps_face_, 700);
+        draw_keycap(canvas, mf, "cc.i.nkc", current_input_mode() == InputMode::Gamepad ? "X" : "G", mf.x(kInL + cap_w + 24.0f), mf.y(320.0f), 22.0f, a,
+                    kZ + 5, caps_face_);
+        if (told)
+            canvas.text("cc.i.nt", told->text.c_str(), mf.x(kInR), mf.y(320.0f), mul_alpha(kMuted, a),
+                        fit_px(canvas, mf, told->text.c_str(), 17.0f, text_face_, 400, well_w - cap_w - 60.0f), text_face_, 400, 0, 2, 1, kZ + 4);
+        canvas.box("cc.i.hr2", mf.x(kInL), mf.y(300.0f + gen_h), mf.dw(well_w), mf.dh(1.0f), mul_alpha(kHair, a), 0, kZ + 3);
+    }
+
     // History: rows close up when there are many (a mod's list), so none is ever cut off.
-    canvas.text("cc.i.hk", "HISTORY", mf.x(kInL), mf.y(332.0f), mul_alpha(kCaption, a), mf.font(13.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
+    canvas.text("cc.i.hk", "HISTORY", mf.x(kInL), mf.y(332.0f + gen_h), mul_alpha(kCaption, a), mf.font(13.0f), caps_face_, 700, 0, 0, 1, kZ + 4);
     const size_t nh = v.histories.size();
-    const float step = nh > 0 ? std::clamp(540.0f / static_cast<float>(nh), 22.0f, 42.0f) : 42.0f;
+    const float step = nh > 0 ? std::clamp((540.0f - gen_h) / static_cast<float>(nh), 22.0f, 42.0f) : 42.0f;
     const float rh = step - 2.0f;
-    float y = 352.0f;
+    float y = 352.0f + gen_h;
     for (size_t i = 0; i < nh; ++i) {
         const std::string hname = trim(v.histories[i]);
         const bool sel = hname == trim(v.history);
@@ -1100,28 +1147,28 @@ void CreationUI::draw_identity(UiCanvas& canvas, const CreationView& v, float a)
                     mf.font(std::min(18.5f, rh * 0.5f)), text_face_, sel ? 700 : 400, 0, 0, 1, kZ + 5, 0.0f, 1.0f, false, hclip);
         y += step;
     }
-    canvas.box("cc.i.vr", mf.x(380.0f), mf.y(320.0f), mf.dw(1.0f), mf.dh(576.0f), mul_alpha(kHair, a), 0, kZ + 3);
+    canvas.box("cc.i.vr", mf.x(380.0f), mf.y(320.0f + gen_h), mf.dw(1.0f), mf.dh(576.0f - gen_h), mul_alpha(kHair, a), 0, kZ + 3);
     const float x = 404.0f, w = kInR - x;
     const bool none = no_history(v);
-    canvas.text("cc.i.ht", none ? "NO HISTORY" : shout(trim(v.history)).c_str(), mf.x(x), mf.y(366.0f), mul_alpha(kBone, a),
+    canvas.text("cc.i.ht", none ? "NO HISTORY" : shout(trim(v.history)).c_str(), mf.x(x), mf.y(366.0f + gen_h), mul_alpha(kBone, a),
                 fit_px(canvas, mf, none ? "NO HISTORY" : shout(trim(v.history)).c_str(), 24.0f, caps_face_, 700, w - (none ? 0.0f : 96.0f)),
                 caps_face_, 700, 0, 0, 1, kZ + 4);
     if (!none) {
-        canvas.text("cc.i.hs", "SELECTED", mf.x(kInR), mf.y(366.0f), mul_alpha(kGiltHi, a), mf.font(12.0f),
+        canvas.text("cc.i.hs", "SELECTED", mf.x(kInR), mf.y(366.0f + gen_h), mul_alpha(kGiltHi, a), mf.font(12.0f),
                     caps_face_, 700, 0, 2, 1, kZ + 4);
     }
-    left_rule(canvas, mf, "cc.i.r", x, x + 260.0f, 394.0f, a, kZ + 4);
+    left_rule(canvas, mf, "cc.i.r", x, x + 260.0f, 394.0f + gen_h, a, kZ + 4);
     if (!none) {
         const HistoryDef* hdef = v.catalog ? v.catalog->find_history_by_name(v.history) : nullptr;
         std::string desc = (hdef && !hdef->description.empty()) ? hdef->description : base_text_for(v, v.history);
         const bool has_effects = hdef && (!hdef->advantage.empty() || !hdef->penalty.empty());
-        const float desc_h = has_effects ? 236.0f : 476.0f;
-        const ClipRect clip{true, mf.x(x), mf.y(410.0f), mf.dw(w), mf.dh(desc_h)};
-        canvas.text("cc.i.hb", desc.c_str(), mf.x(x), mf.y(414.0f), mul_alpha(kMuted, a), mf.font(18.5f), text_face_, 400, 0, 0, 0,
+        const float desc_h = (has_effects ? 236.0f : 476.0f) - gen_h + (gen_h > 0.0f && has_effects ? 44.0f : 0.0f); // the cards give some room
+        const ClipRect clip{true, mf.x(x), mf.y(410.0f + gen_h), mf.dw(w), mf.dh(desc_h)};
+        canvas.text("cc.i.hb", desc.c_str(), mf.x(x), mf.y(414.0f + gen_h), mul_alpha(kMuted, a), mf.font(18.5f), text_face_, 400, 0, 0, 0,
                     kZ + 4, mf.dw(w), 1.2f, false, clip);
         if (has_effects) {
-            const float adv_y = 662.0f;
-            const float card_h = 104.0f;
+            const float card_h = gen_h > 0.0f ? 82.0f : 104.0f;
+            const float adv_y = 884.0f - 14.0f - card_h * 2.0f;
             const std::string adv_txt = hdef->advantage.empty() ? std::string("None") : hdef->advantage;
             const std::string pen_txt = hdef->penalty.empty() ? std::string("None") : hdef->penalty;
 
@@ -1147,15 +1194,15 @@ void CreationUI::draw_identity(UiCanvas& canvas, const CreationView& v, float a)
                         mf.font(17.0f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(w - 34.0f), 1.15f, false, pclip);
         }
     } else {
-        canvas.text("cc.i.hb", "A history grants a starting bonus along with a drawback. Choosing one is optional.", mf.x(x), mf.y(414.0f),
+        canvas.text("cc.i.hb", "A history grants a starting bonus along with a drawback. Choosing one is optional.", mf.x(x), mf.y(414.0f + gen_h),
                     mul_alpha(kMuted, a), mf.font(19.0f), text_face_, 400, BLSE_FONT_ITALIC, 0, 0, kZ + 4, mf.dw(w), 1.2f);
-        canvas.box("cc.i.nc", mf.x(x), mf.y(484.0f), mf.dw(w), mf.dh(116.0f), mul_alpha(0x120B0DD0u, a), mul_alpha(0xC9A35C28u, a), kZ + 3,
+        canvas.box("cc.i.nc", mf.x(x), mf.y(484.0f + gen_h), mf.dw(w), mf.dh(116.0f), mul_alpha(0x120B0DD0u, a), mul_alpha(0xC9A35C28u, a), kZ + 3,
                    mf.dh(3.0f));
-        canvas.box("cc.i.ncb", mf.x(x), mf.y(484.0f), mf.dw(2.0f), mf.dh(116.0f), mul_alpha(kGilt, a), 0, kZ + 4);
-        canvas.text("cc.i.nck", "NO HISTORY SELECTED", mf.x(x + 22.0f), mf.y(510.0f), mul_alpha(kCaption, a), mf.font(12.0f), caps_face_, 700, 0, 0,
+        canvas.box("cc.i.ncb", mf.x(x), mf.y(484.0f + gen_h), mf.dw(2.0f), mf.dh(116.0f), mul_alpha(kGilt, a), 0, kZ + 4);
+        canvas.text("cc.i.nck", "NO HISTORY SELECTED", mf.x(x + 22.0f), mf.y(510.0f + gen_h), mul_alpha(kCaption, a), mf.font(12.0f), caps_face_, 700, 0, 0,
                     1, kZ + 4);
         canvas.text("cc.i.ncb2", "Start with your clan's default traits. Select a history on the left to view its effects.",
-                    mf.x(x + 22.0f), mf.y(530.0f), mul_alpha(kMuted, a), mf.font(17.5f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(w - 44.0f), 1.15f);
+                    mf.x(x + 22.0f), mf.y(530.0f + gen_h), mul_alpha(kMuted, a), mf.font(17.5f), text_face_, 400, 0, 0, 0, kZ + 4, mf.dw(w - 44.0f), 1.15f);
     }
 }
 
@@ -1857,6 +1904,10 @@ CreationAction CreationUI::on_key(const char* keyc) {
         } else if ((left || right) && v.genders.size() >= 2) {
             const std::string to = pick(v.genders, v.gender, right ? 1 : -1);
             if (!to.empty() && trim(to) != trim(v.gender)) return {CreationAction::Kind::Gender, to, 0};
+        } else if ((k == "g" || k == "r") && !v.generations.empty()) { // r: X on a controller
+            size_t i = 0;
+            while (i < v.generations.size() && v.generations[i].number != v.generation) ++i;
+            return {CreationAction::Kind::Generation, "", v.generations[i + 1 < v.generations.size() ? i + 1 : 0].number};
         }
     } else if (step_ == kTraits) {
         const auto cols = trait_columns(v);

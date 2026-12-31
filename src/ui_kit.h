@@ -122,7 +122,7 @@ float draw_key_prompt(UiCanvas& canvas, const MenuFrame& mf, const char* prefix,
 void draw_pips(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float x, float y, float pip_h_ref,
                int value, int max_pips, float alpha, int z, bool pending = false);
 // Ruby pips with additional glowing-gold staged pips (`base_val` crimson + `staged_val` gold), and after them
-// `bonus_val` pale gold ones: what effects add to the points.
+// `bonus_val` pale gold ones: what effects add to the points. Bonus points beyond max_pips are a darker gold.
 void draw_pips_staged(UiCanvas& canvas, const MenuFrame& mf, const char* prefix, float x, float y, float pip_h_ref,
                       int base_val, int staged_val, int max_pips, float alpha, int z, int bonus_val = 0);
 // An ornamented gilt rail from x0 to x1 (normalized) centred on cy, h_px reference pixels tall, with the
